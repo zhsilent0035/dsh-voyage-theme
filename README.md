@@ -1,6 +1,9 @@
 # 远航 Voyage — DeepSeek Harness 太空主题插件
 
-> **推理强度 = 离地距离**。档位越低越近地（蓝青瑞利散射地平线、明亮星群），越高越驶向深空与引力奇点（日蚀日冕 → 量子脉冲星双极喷流 → 卡冈图雅黑洞）。
+> **推理强度 = 离地距离**。档位越低越近地（蓝青瑞利散射地平线、明亮星群），越高越驶向深空与引力奇点（日蚀日冕 → 量子脉冲星双极喷流 → 卡冈图雅黑洞）。<img width="1334" height="741" alt="image" src="https://github.com/user-attachments/assets/6b3fba4d-5160-4c4a-b3be-88faff7dae09" />
+<img width="1268" height="701" alt="image" src="https://github.com/user-attachments/assets/a31f362d-a43e-435c-85fa-d381ba2c367e" />
+
+
 
 ## 视觉与特性（v1.4.3）
 
