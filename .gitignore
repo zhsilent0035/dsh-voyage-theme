@@ -1,0 +1,13 @@
+# Dependencies & local debug artifacts
+node_modules/
+tools/verify-out/
+tools/cdp-*
+tools/restart-dsh.bat
+release-github/
+.edge-*/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
