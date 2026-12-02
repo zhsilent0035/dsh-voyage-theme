@@ -1,9 +1,6 @@
 # 远航 Voyage — DeepSeek Harness 太空主题插件
 
 > **推理强度 = 离地距离**。档位越低越近地（蓝青瑞利散射地平线、明亮星群），越高越驶向深空与引力奇点（日蚀日冕 → 量子脉冲星双极喷流 → 卡冈图雅黑洞）。
-<img width="1310" height="637" alt="image" src="https://github.com/user-attachments/assets/65d93989-ca13-45f5-8a43-afbfbd26ef7e" />
-<img width="1240" height="561" alt="image" src="https://github.com/user-attachments/assets/24b254ad-5c31-436a-9a8c-4375382193a6" />
-
 
 ## 视觉与特性（v1.4.3）
 
@@ -22,14 +19,26 @@
 
 ## 安装
 
-要求：DeepSeek Harness (DSH) `0.2.x` 桌面端（`client platform=web`）。
+要求：DeepSeek Harness (DSH) `0.2.x` 桌面端（`client platform=web`）、Node ≥ 22（仅本地跑自测时需要）。
+
+已在 **DSH 0.2.2-rc.5 / Electron 44.7.0 / Chromium 152 / Node 24.22.1** 实机验证（Windows），自测 136 条断言。
 
 1. 克隆或下载本仓库到本地目录（建议使用无中文/无空格路径，例如 `D:\Plugins\voyage-theme`）。
 2. 在 DSH 中安装插件包：
    ```bash
    plugin_manager install_bundle target=<你的本地插件路径>
    ```
-3. 刷新或重启 DSH 页面即可生效。
+3. **重启 DSH 应用**后生效：桌面端按 `Ctrl+R` 只会重载页面，不会重新加载插件 bundle —— 请从托盘菜单退出应用再重新打开。
+
+卸载：在 DSH 插件管理里禁用或移除 `voyage-theme`，插件会在 `disable()` 里逐个还原它改动过的节点与属性（画布、样式、舞台透明标记、铭牌、控制台），不留残留。
+
+## 安全与隐私
+
+- **零网络**：不发起任何 `fetch` / `XMLHttpRequest` / `WebSocket` / `sendBeacon`，无遥测、无统计。
+- **零外部依赖**：没有 npm 依赖，没有 `install`/`postinstall` 脚本，不会在安装时执行任何代码。
+- **不读你的内容**：不读取会话正文、不碰 `cookie`、不碰凭据；只写一个 `localStorage` 键（`voyage-theme:config`）保存面板设置。
+- **无动态执行**：没有 `eval` / `new Function` / `innerHTML`，所有 DOM 都由 `createElement` + `textContent` 构建。
+- **可完整还原**：`prefers-reduced-motion`、`forced-colors`（高对比度）会自动退让；禁用后 100% 回到原生界面。
 
 ## 目录结构
 

@@ -1,8 +1,21 @@
 {
-  "name": "@local/voyage-theme",
+  "name": "dsh-voyage-theme",
   "version": "1.4.3",
-  "private": true,
   "type": "module",
+  "description": "远航 Voyage — 推理强度即离地距离的太空主题（web 客户端）",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhsilent0035/dsh-voyage-theme.git"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "theme",
+    "plugin",
+    "space",
+    "ui"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
@@ -15,14 +28,14 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "description": "远航 Voyage — 推理强度即离地距离的太空主题（web 客户端）",
   "files": [
     "index.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
     "bundle": {
