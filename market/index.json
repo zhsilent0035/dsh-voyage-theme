@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "title": "Voyage",
+  "description": "DSH 主题插件索引",
+  "plugins": [
+    {
+      "name": "dsh-voyage-theme",
+      "title": "远航 Voyage",
+      "description": "推理强度即离地距离：五档天体叙事（近地弧光 → 月面弧线 → 日蚀日冕 → 量子脉冲星 → 卡冈图雅黑洞），纯前端零依赖",
+      "icon": "https://raw.githubusercontent.com/zhsilent0035/dsh-voyage-theme/main/icon.svg",
+      "author": "zhsilent0035",
+      "homepage": "https://github.com/zhsilent0035/dsh-voyage-theme",
+      "repository": {
+        "url": "https://github.com/zhsilent0035/dsh-voyage-theme"
+      },
+      "versions": [
+        {
+          "version": "1.4.3",
+          "publishTimestamp": 1796221852,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/zhsilent0035/dsh-voyage-theme",
+            "commit": "488567ead541d355d7b789e8123cd09b6be96d76"
+          }
+        }
+      ]
+    }
+  ]
+}
