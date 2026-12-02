@@ -1,0 +1,12 @@
+{
+  "title": "Voyage",
+  "description": "Space voyage theme: the higher the reasoning effort, the deeper and quieter the view.",
+  "toggle": "Enable Voyage theme",
+  "anchors": {
+    "leo": "LOW EARTH ORBIT",
+    "moon": "LUNAR ORBIT",
+    "sun": "SOLAR ORBIT",
+    "deep": "DEEP SPACE",
+    "horizon": "EVENT HORIZON"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "zh": {
+    "title": "远航",
+    "description": "太空远航主题：随推理强度离地越远，画面越深邃、越静谧。",
+    "toggle": "启用远航主题",
+    "anchors": {
+      "leo": "近地轨道",
+      "moon": "月球轨道",
+      "sun": "太阳轨道",
+      "deep": "深空",
+      "horizon": "事件视界"
+    }
+  },
+  "en": {
+    "title": "Voyage",
+    "description": "Space voyage theme: the higher the reasoning effort, the deeper and quieter the view.",
+    "toggle": "Enable Voyage theme",
+    "anchors": {
+      "leo": "LOW EARTH ORBIT",
+      "moon": "LUNAR ORBIT",
+      "sun": "SOLAR ORBIT",
+      "deep": "DEEP SPACE",
+      "horizon": "EVENT HORIZON"
+    }
+  }
+}
