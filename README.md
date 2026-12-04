@@ -1,11 +1,14 @@
 # 远航 Voyage — DeepSeek Harness 太空主题插件
 
-> **推理强度 = 离地距离**。档位越低越近地（蓝青瑞利散射地平线、明亮星群），越高越驶向深空与引力奇点（日蚀日冕 → 量子脉冲星双极喷流 → 卡冈图雅黑洞）。<img width="1334" height="741" alt="image" src="https://github.com/user-attachments/assets/6b3fba4d-5160-4c4a-b3be-88faff7dae09" />
-<img width="1268" height="701" alt="image" src="https://github.com/user-attachments/assets/a31f362d-a43e-435c-85fa-d381ba2c367e" />
+> **推理强度 = 离地距离**。档位越低越近地（蓝青瑞利散射地平线、明亮星群），越高越驶向深空与引力奇点（日蚀日冕 → 量子脉冲星双极喷流 → 卡冈图雅黑洞）。
 
+## 效果预览
 
+![DEEP SPACE — 量子脉冲星与双极喷流](./assets/deep-space.png)
 
-## 视觉与特性（v1.4.3）
+![EVENT HORIZON — 卡冈图雅黑洞与吸积盘](./assets/event-horizon.png)
+
+## 视觉与特性
 
 - **五档太空天体叙事**：随推理强度自动切换深空色温、双色科幻光谱（`--voyage-accent` + `--voyage-accent-2`）与专属天体奇观：
   | 锚点 | 铭牌显示 | 深色光谱 | 标志天体与视觉特征 |
@@ -26,7 +29,10 @@
 
 已在 **DSH 0.2.2-rc.5 / Electron 44.7.0 / Chromium 152 / Node 24.22.1** 实机验证（Windows），自测 136 条断言。
 
-1. 克隆或下载本仓库到本地目录（建议使用无中文/无空格路径，例如 `D:\Plugins\voyage-theme`）。
+1. 克隆或下载本仓库到本地目录（建议使用无中文/无空格路径，例如 `D:\Plugins\dsh-voyage-theme`）：
+   ```bash
+   git clone https://github.com/zhsilent0035/dsh-voyage-theme.git
+   ```
 2. 在 DSH 中安装插件包：
    ```bash
    plugin_manager install_bundle target=<你的本地插件路径>
@@ -46,12 +52,16 @@
 ## 目录结构
 
 ```text
-voyage-theme/
+dsh-voyage-theme/
 ├── package.json          # DSH bundle 清单
 ├── cordis.patch.yml      # Cordis insert 声明（id: voyage-theme）
 ├── index.js              # Host 侧入口（空实现，纯前端插件）
 ├── client.js             # 客户端渲染、样式注入、控制台与生命周期
 ├── icon.svg              # 插件图标
+├── screenshots.json      # 插件市场预览图清单
+├── assets/
+│   ├── deep-space.png    # 深空脉冲星预览截图
+│   └── event-horizon.png # 事件视界黑洞预览截图
 ├── locale/
 │   ├── zh.json           # 中文语言包
 │   └── en.json           # 英文语言包
