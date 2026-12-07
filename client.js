@@ -116,16 +116,15 @@ window.__ModuleLoader__.load({
     const HOLE_TILT = (-22 * Math.PI) / 180;
     const OBSERVE_THROTTLE_MS = 120;
     const STAGE_SCAN_MS = 800;
-    /* 自适应帧率阶梯与滞回阈值（毫秒 / 帧数） */
-    const FPS_LADDER = [30, 15, 8, 6];
-    const PERF_SLOW_MS = 12;
-    const PERF_FAST_MS = 5;
-    const PERF_SLOW_N = 60;
+    /* 自适应帧率阶梯与 p90 窗口（先降画质 Q2→Q1→Q0，再降帧率 60→30→20，永不低于 20） */
+    const TARGET_FPS = 60;
+    const FPS_LADDER = [60, 30, 20];
+    const BLUR_FPS = 30;
+    const PERF_WINDOW = 90;
+    const PERF_EVAL_EVERY = 45;
     /* 天体切档的浮现时长：与 650ms 跃迁星轨接续，读起来是「跃迁结束→天体浮现」 */
     const FEATURE_APPEAR_MS = 350;
-    const PERF_FAST_N = 300;
     const MAX_GEARS = 12;
-    const IDLE_FPS_MS = 250;
     const CONFIG_STORAGE_KEY = 'voyage-theme:config';
 
     const DEFAULT_CONFIG = {
@@ -133,7 +132,7 @@ window.__ModuleLoader__.load({
       glass: true,         // 舷窗玻璃半透明表面
       warp: true,          // 换档跃迁光尾过渡
       readout: true,       // 轨道读数行
-      fps: 30,             // 30 / 15 / 0（0=静态）
+      fps: 60,             // 60 / 0（0=静态；旧版 30/15 自动迁移为 60）
       lightStrength: 1.0,  // 浅色晨昏强度倍率
       parallax: true,      // 舷窗 3D 鼠标视差
     };
@@ -143,6 +142,7 @@ window.__ModuleLoader__.load({
       on: false,
       gearIndex: 0,
       gearCount: 0,
+      anchorKey: 'leo',
       anchorKeys: [],
       effortCountSeen: 0,
       menuTexts: null,
@@ -151,10 +151,21 @@ window.__ModuleLoader__.load({
       reduced: false,
       mqReduced: null,
       readoutTimer: 0,
-      fpsCap: 30,
-      slowFrames: 0,
-      fastFrames: 0,
+      fpsCap: TARGET_FPS,
+      quality: 2,
+      vsyncMs: 0,
+      frameDiv: 1,
+      rafTick: 0,
+      lastRaf: 0,
+      costBuf: null,
+      costN: 0,
+      costIdx: 0,
+      costTick: 0,
+      p50: 0,
+      p90: 0,
+      longFrames: 0,
       sidebarEl: null,
+      composerEl: null,
       scrollEl: null,
       featureAppearT0: 0,
       raf: 0,
@@ -167,8 +178,11 @@ window.__ModuleLoader__.load({
       pmx: 0,
       pmy: 0,
       flowPhase: 0,
+      pulsePhase: 0,
+      gravPhase: 0,
       starAlpha: [],
       params: null,
+      lerpParams: null,
       fromParams: null,
       toParams: null,
       paramT0: 0,
@@ -186,6 +200,8 @@ window.__ModuleLoader__.load({
       appRoot: null,
       flowContainer: null,
       hiddenCanvases: new Set(),
+      checkedCanvases: new WeakSet(),
+      canvasDirty: true,
       clearedStages: new Set(),
       lastStageScan: 0,
       seenRows: new WeakSet(),
@@ -229,7 +245,8 @@ window.__ModuleLoader__.load({
       };
       cfg.intensity = num(cfg.intensity, DEFAULT_CONFIG.intensity, 0, 1.5);
       cfg.lightStrength = num(cfg.lightStrength, DEFAULT_CONFIG.lightStrength, 0, 1.5);
-      cfg.fps = [0, 15, 30].includes(num(cfg.fps, -1, -1, 999)) ? num(cfg.fps, -1, -1, 999) : DEFAULT_CONFIG.fps;
+      const fpsNum = Number(cfg.fps);
+      cfg.fps = fpsNum === 0 ? 0 : TARGET_FPS; // 仅保留 60 / 静态（0）；旧版 30/15/脏值一律迁移为 60
       cfg.glass = cfg.glass !== false;
       cfg.warp = cfg.warp !== false;
       cfg.readout = cfg.readout !== false;
@@ -337,9 +354,12 @@ window.__ModuleLoader__.load({
 
     // 离屏缓存（全部按需小尺寸分配，避免整屏三倍显存占用）
     let arcLayer = null, arcKey = '', arcBandH = 0;
-    /* 单槽位天体缓存：黑洞吸积环 / 日蚀日冕 / 脉冲星共用一张离屏画布。
-       切档先把旧图 width=height=0，主动归还 GPU backing store，显存上限锁死在一套。 */
-    let featureLayer = null, featureKey = '', featureSize = 0;
+    let dustLayer = null, dustKey = '';
+    let flareLayer = null, flareKey = '', flareW = 0;
+    /* 双 bundle 天体缓存（当前档 + 上一档 + 空闲预热槽）：
+       每个 bundle 包含该档专属的多张离屏层，切档时旧前槽主动 width=height=0 归还 GPU 显存，
+       来回切换零重建；跃迁 650ms 内通过 requestIdleCallback 预构建目标档，彻底消除切档卡顿。 */
+    let featureBundle = null, prevBundle = null, pendingBundle = null, featureSize = 0, idleHandle = 0;
     let starSprites = null, starSpritesDark = null;
 
     function disposeCanvas(c) {
@@ -347,25 +367,148 @@ window.__ModuleLoader__.load({
       try { c.width = 0; c.height = 0; } catch (e) { /* noop */ }
     }
 
-    /* 分配（或确认已缓存）唯一槽位；命中缓存返回 null，调用方直接用 featureLayer */
-    function allocFeature(key, cssSize, dpr) {
-      if (cssSize < 16) return null;                 // 最小化 / 窗口极小时的 0×0 守卫
-      if (featureLayer && featureKey === key) return null;
-      disposeCanvas(featureLayer);
-      featureLayer = null;
+    function makeLayer(cssSize, dpr) {
+      if (cssSize < 16) return null;
       const c = document.createElement('canvas');
-      c.width = Math.round(cssSize * dpr);
-      c.height = Math.round(cssSize * dpr);
+      c.width = Math.max(1, Math.round(cssSize * dpr));
+      c.height = Math.max(1, Math.round(cssSize * dpr));
       const g = c.getContext && c.getContext('2d');
       if (!g) { disposeCanvas(c); return null; }
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      featureLayer = c;
-      featureKey = key;
-      featureSize = cssSize;
-      /* 单槽位切换是硬切（同一张 canvas 直接换图），记下建层时刻，
-         renderFrame 用 350ms easeOutCubic 做「从深空浮现」，与 650ms 跃迁星轨接续。 */
+      return { c, g };
+    }
+
+    function disposeBundle(b) {
+      if (!b || !b.layers) return;
+      for (const k in b.layers) disposeCanvas(b.layers[k]);
+      b.layers = null;
+    }
+
+    const ric = (typeof requestIdleCallback === 'function')
+      ? (fn) => requestIdleCallback(fn, { timeout: 300 })
+      : (fn) => setTimeout(fn, 16);
+    const cic = (typeof cancelIdleCallback === 'function') ? cancelIdleCallback : clearTimeout;
+
+    function cancelIdle() {
+      if (idleHandle) { cic(idleHandle); idleHandle = 0; }
+    }
+
+    function disposeAllBundles() {
+      disposeBundle(featureBundle);
+      disposeBundle(prevBundle);
+      disposeBundle(pendingBundle);
+      featureBundle = prevBundle = pendingBundle = null;
+      featureSize = 0;
+      cancelIdle();
+    }
+
+    function getBundle(key, build) {
+      if (featureBundle && featureBundle.key === key) return featureBundle;
+      let next = null;
+      if (pendingBundle && pendingBundle.key === key) { next = pendingBundle; pendingBundle = null; }
+      else if (prevBundle && prevBundle.key === key) { next = prevBundle; prevBundle = null; }
+      else next = build();
+      if (!next) return null;
+      disposeBundle(prevBundle);
+      prevBundle = featureBundle;
+      featureBundle = next;
+      featureSize = next.size;
       state.featureAppearT0 = perfNow();
-      return g;
+      return featureBundle;
+    }
+
+    function bundleSpecFor(anchor) {
+      const W = window.innerWidth || 0, H = window.innerHeight || 0;
+      if (W < 16 || H < 16) return null;
+      const ringR = Math.min(W, H) * 0.115;
+      const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
+      const dk = state.dark ? 'd' : 'l';
+      if (anchor === 'sun') {
+        const r = Math.max(24, Math.round(ringR * 0.9));
+        const size = Math.ceil(r * 4.8);
+        return { key: 'sun:' + size + '@' + dpr + '|' + dk, build: () => buildSunBundle(r, size, dpr) };
+      }
+      if (anchor === 'deep') {
+        const r = Math.max(26, Math.round(ringR * 0.86));
+        const size = Math.ceil(r * 5.6);
+        return { key: 'deep:' + size + '@' + dpr + '|' + dk, build: () => buildPulsarBundle(r, size, dpr) };
+      }
+      if (anchor === 'horizon') {
+        const r = Math.max(28, Math.round(ringR));
+        const size = Math.ceil(r * 5.6);
+        return { key: 'horizon:' + size + '@' + dpr + '|' + dk, build: () => buildRingBundle(r, size, dpr) };
+      }
+      return null;
+    }
+
+    /* 切档跃迁期间在空闲帧预构建目标天体 bundle，避免在跃迁首帧同步阻塞主线程 */
+    function prewarmBundle(anchor) {
+      cancelIdle();
+      if (anchor !== 'sun' && anchor !== 'deep' && anchor !== 'horizon') return;
+      idleHandle = ric(() => {
+        idleHandle = 0;
+        if (!state.on) return;
+        const spec = bundleSpecFor(anchor);
+        if (!spec) return;
+        if ((featureBundle && featureBundle.key === spec.key) || (prevBundle && prevBundle.key === spec.key)) return;
+        disposeBundle(pendingBundle);
+        pendingBundle = spec.build();
+      });
+    }
+
+    /* 远景星尘预渲染为单张整屏静态层，每帧仅 1 次 drawImage（彻底消除 130 次 globalAlpha+fillRect） */
+    function ensureDustLayer(W, H) {
+      if (W < 16 || H < 16 || !state.dust.length) return null;
+      const dpr = Math.min(window.devicePixelRatio || 1, CANVAS_DPR_MAX);
+      const key = W + 'x' + H + '@' + dpr + '|' + (state.dark ? 'd' : 'l');
+      if (dustLayer && dustKey === key) return dustLayer;
+      disposeCanvas(dustLayer);
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(W * dpr));
+      c.height = Math.max(1, Math.round(H * dpr));
+      const g = c.getContext && c.getContext('2d');
+      if (!g) { disposeCanvas(c); dustLayer = null; dustKey = ''; return null; }
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const dark = state.dark;
+      g.fillStyle = dark ? '#D6E2F5' : '#FFFFFF';
+      for (let i = 0; i < state.dust.length; i++) {
+        const d = state.dust[i];
+        g.globalAlpha = clamp01(d.a * (dark ? 1 : 0.72));
+        g.fillRect(d.x * W, d.y * H, d.r * 1.4, d.r * 1.4);
+      }
+      g.globalAlpha = 1;
+      dustLayer = c;
+      dustKey = key;
+      return dustLayer;
+    }
+
+    /* 太阳变形镜头拉丝离屏条带：预渲染渐变一次，逐帧仅用 globalAlpha 脉冲 */
+    function ensureSunFlareLayer(W) {
+      const span = W * 0.36;
+      const fw = Math.max(32, Math.ceil(span * 1.35));
+      const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
+      const key = fw + '@' + dpr + '|' + (state.dark ? 'd' : 'l');
+      if (flareLayer && flareKey === key) return flareLayer;
+      disposeCanvas(flareLayer);
+      const c = document.createElement('canvas');
+      c.width = Math.round(fw * dpr);
+      c.height = Math.round(4 * dpr);
+      const g = c.getContext && c.getContext('2d');
+      if (!g) { disposeCanvas(c); flareLayer = null; flareKey = ''; return null; }
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const dark = state.dark;
+      const grd = g.createLinearGradient(0, 2, fw, 2);
+      grd.addColorStop(0.00, 'rgba(252,211,77,0)');
+      grd.addColorStop(0.68, dark ? 'rgba(252,211,77,0.40)' : 'rgba(217,119,6,0.26)');
+      grd.addColorStop(0.78, dark ? 'rgba(255,253,245,0.88)' : 'rgba(255,248,220,0.65)');
+      grd.addColorStop(0.88, dark ? 'rgba(251,113,133,0.28)' : 'rgba(225,29,72,0.18)');
+      grd.addColorStop(1.00, 'rgba(251,113,133,0)');
+      g.fillStyle = grd;
+      g.fillRect(0, 1, fw, 2);
+      flareLayer = c;
+      flareKey = key;
+      flareW = fw;
+      return flareLayer;
     }
 
     function buildStars() {
@@ -543,88 +686,116 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /* ───────── Medium（sun）日蚀日冕 + 11 点方向钻石环 + 磁环日珥 ─────────
-       共用唯一槽位，切档时上一档天体先 width=height=0 让出显存。 */
-    function ensureEclipseLayer(rad) {
-      const r = Math.max(24, Math.round(rad));
-      const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
-      const size = Math.ceil(r * 4.8);
-      const key = 'sun:' + size + '@' + dpr + '|' + (state.dark ? 'd' : 'l');
-      if (featureLayer && featureKey === key) return featureLayer;
-      const g = allocFeature(key, size, dpr);
-      if (!g) return null;
-
-      const mid = size / 2;
-      const dark = state.dark;
-      const cGold = dark ? ANCHORS.sun.dark : ANCHORS.sun.light;
-      const cRose = dark ? ANCHORS.sun.dark2 : ANCHORS.sun.light2;
-      const cHot = '#FFF7E0';
-
-      // 1. 外层丝状日冕柔光
-      const corona = g.createRadialGradient(mid, mid, r * 0.85, mid, mid, r * 2.3);
+    /* ───────── Medium（sun）日全食轻量经典版：珍珠白/香槟金静谧日冕 + 6 芒钻石星芒 ─────────
+       与 Max 黑洞（-22° 斜宽盘、深绯红移、高速涡旋）形成清晰对比；每帧仅 2 次 drawImage。 */
+    function paintSunStatic(g, mid, r, cGold, cRose, cHot, dark) {
+      // 1. 静谧珍珠白/淡香槟金丝状日冕柔光
+      const corona = g.createRadialGradient(mid, mid, r * 0.85, mid, mid, r * 2.25);
       corona.addColorStop(0.00, rgba(cGold, 0));
-      corona.addColorStop(0.14, rgba(cGold, dark ? 0.42 : 0.24));
-      corona.addColorStop(0.42, rgba(cRose, dark ? 0.16 : 0.08));
+      corona.addColorStop(0.14, rgba(cHot, dark ? 0.36 : 0.22));
+      corona.addColorStop(0.36, rgba(cGold, dark ? 0.24 : 0.14));
+      corona.addColorStop(0.68, rgba(cRose, dark ? 0.09 : 0.05));
       corona.addColorStop(1.00, rgba(cRose, 0));
       g.fillStyle = corona;
-      g.beginPath(); g.arc(mid, mid, r * 2.3, 0, Math.PI * 2); g.fill();
+      g.beginPath(); g.arc(mid, mid, r * 2.25, 0, Math.PI * 2); g.fill();
 
-      // 2. 紧贴日缘的两道磁环日珥
+      // 2. 紧贴日缘的两道克制磁环日珥
       g.save();
       g.filter = 'blur(1.5px)';
-      g.strokeStyle = rgba(cRose, dark ? 0.65 : 0.40);
-      g.lineWidth = 1.6;
+      g.strokeStyle = rgba(cRose, dark ? 0.58 : 0.36);
+      g.lineWidth = 1.5;
       g.beginPath();
       g.moveTo(mid + r * 0.78, mid - r * 0.56);
-      g.quadraticCurveTo(mid + r * 1.28, mid - r * 0.48, mid + r * 0.94, mid - r * 0.18);
+      g.quadraticCurveTo(mid + r * 1.24, mid - r * 0.48, mid + r * 0.94, mid - r * 0.18);
       g.stroke();
       g.beginPath();
       g.moveTo(mid - r * 0.88, mid + r * 0.40);
-      g.quadraticCurveTo(mid - r * 1.24, mid + r * 0.68, mid - r * 0.62, mid + r * 0.76);
+      g.quadraticCurveTo(mid - r * 1.20, mid + r * 0.66, mid - r * 0.62, mid + r * 0.76);
       g.stroke();
       g.restore();
 
-      // 3. 暗紫黑蚀盘（不刺眼，并真实遮住背后星尘）
+      // 3. 暗紫黑蚀盘（真实遮挡后方星尘）
       g.fillStyle = dark ? '#08050D' : '#F4ECE1';
       g.beginPath(); g.arc(mid, mid, r * 0.97, 0, Math.PI * 2); g.fill();
 
       // 4. 内冕亮边（11 点方向最亮）
       const rim = g.createLinearGradient(mid - r, mid - r, mid + r, mid + r);
       rim.addColorStop(0.00, rgba(cHot, dark ? 0.96 : 0.80));
-      rim.addColorStop(0.38, rgba(cGold, dark ? 0.70 : 0.48));
-      rim.addColorStop(1.00, rgba(cRose, dark ? 0.22 : 0.14));
+      rim.addColorStop(0.40, rgba(cGold, dark ? 0.68 : 0.46));
+      rim.addColorStop(1.00, rgba(cRose, dark ? 0.18 : 0.12));
       g.strokeStyle = rim;
       g.lineWidth = 1.5;
       g.beginPath(); g.arc(mid, mid, r * 0.985, 0, Math.PI * 2); g.stroke();
-
-      // 5. 钻石环爆发点
-      const dx = mid - r * 0.64, dy = mid - r * 0.74;
-      const gem = g.createRadialGradient(dx, dy, 0, dx, dy, r * 0.42);
-      gem.addColorStop(0, rgba(cHot, dark ? 0.98 : 0.85));
-      gem.addColorStop(0.28, rgba(cGold, dark ? 0.55 : 0.35));
-      gem.addColorStop(1, rgba(cGold, 0));
-      g.fillStyle = gem;
-      g.beginPath(); g.arc(dx, dy, r * 0.42, 0, Math.PI * 2); g.fill();
-
-      return featureLayer;
     }
 
-    /* ───────── High（deep）量子脉冲星 + 双极相对论喷流 ───────── */
-    function ensurePulsarLayer(rad) {
-      const r = Math.max(26, Math.round(rad));
-      const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
-      const size = Math.ceil(r * 5.6);
-      const key = 'deep:' + size + '@' + dpr + '|' + (state.dark ? 'd' : 'l');
-      if (featureLayer && featureKey === key) return featureLayer;
-      const g = allocFeature(key, size, dpr);
-      if (!g) return null;
-
-      const mid = size / 2;
+    function buildSunBundle(r, size, dpr) {
       const dark = state.dark;
-      const cViolet = dark ? ANCHORS.deep.dark : ANCHORS.deep.light;
-      const cCyan = dark ? ANCHORS.deep.dark2 : ANCHORS.deep.light2;
-      const cWhite = '#F0FDFF';
+      const cGold = dark ? '#FCD34D' : ANCHORS.sun.light;
+      const cRose = dark ? ANCHORS.sun.dark2 : ANCHORS.sun.light2;
+      const cHot = '#FFFDF5';
+      const mid = size / 2;
 
+      const disk = makeLayer(size, dpr);
+      if (!disk) return null;
+      paintSunStatic(disk.g, mid, r, cGold, cRose, cHot, dark);
+
+      // 11 点方向 6 芒衍射星芒 sprite（JWST 风格钻石环）
+      const ss = Math.ceil(r * 1.5);
+      const star = makeLayer(ss, dpr);
+      if (!star) { disposeCanvas(disk.c); return null; }
+      const h = ss / 2, sg = star.g;
+      const glow = sg.createRadialGradient(h, h, 0, h, h, h * 0.42);
+      glow.addColorStop(0, rgba(cHot, 1));
+      glow.addColorStop(0.3, rgba(cGold, dark ? 0.52 : 0.34));
+      glow.addColorStop(1, rgba(cGold, 0));
+      sg.fillStyle = glow;
+      sg.beginPath(); sg.arc(h, h, h * 0.42, 0, Math.PI * 2); sg.fill();
+      sg.translate(h, h);
+      for (let k = 0; k < 6; k++) {
+        sg.save();
+        sg.rotate(k * Math.PI / 3 + Math.PI / 12);
+        const lg = sg.createLinearGradient(0, 0, h, 0);
+        lg.addColorStop(0, rgba(cHot, dark ? 0.92 : 0.72));
+        lg.addColorStop(1, rgba(cGold, 0));
+        sg.fillStyle = lg;
+        sg.beginPath();
+        sg.moveTo(0, -0.85);
+        sg.lineTo(h * (k % 2 ? 0.68 : 1), 0);
+        sg.lineTo(0, 0.85);
+        sg.closePath();
+        sg.fill();
+        sg.restore();
+      }
+
+      return {
+        key: 'sun:' + size + '@' + dpr + '|' + (dark ? 'd' : 'l'),
+        size, r, starS: ss,
+        layers: { disk: disk.c, star: star.c },
+      };
+    }
+
+    function drawEclipse(B, px, py, now, intensity, appearA, sz) {
+      const L = B.layers, s = sz / B.size, t = now / 1000;
+      const baseA = clamp01(intensity * appearA);
+      const pulse = 0.90 + 0.10 * Math.sin(2 * Math.PI * t / 7);
+      const rr = B.r * s;
+
+      ctx2d.save();
+      ctx2d.translate(px, py);
+      ctx2d.globalAlpha = clamp01(baseA * pulse);
+      ctx2d.drawImage(L.disk, -sz / 2, -sz / 2, sz, sz);
+
+      ctx2d.globalCompositeOperation = state.dark ? 'lighter' : 'source-over';
+      const ssz = B.starS * s * (1 + 0.12 * Math.sin(2 * Math.PI * t / 7 + 1.3));
+      ctx2d.globalAlpha = clamp01(baseA * (0.85 + 0.15 * pulse) * (state.dark ? 1 : 0.6));
+      ctx2d.drawImage(L.star, -rr * 0.64 - ssz / 2, -rr * 0.74 - ssz / 2, ssz, ssz);
+      ctx2d.restore();
+      ctx2d.globalAlpha = 1;
+      ctx2d.globalCompositeOperation = 'source-over';
+    }
+
+    /* ───────── High（deep）量子脉冲星：灯塔扫束 + 心跳脉冲 + 激波环 + 偶极磁力线 + 风云 + 22 光子流 ───────── */
+    function paintPulsarBody(g, mid, r, cViolet, cCyan, cWhite, dark) {
       // 1. 远场紫青电离星云晕
       const nebula = g.createRadialGradient(mid, mid, 2, mid, mid, r * 2.2);
       nebula.addColorStop(0.00, rgba(cCyan, dark ? 0.34 : 0.20));
@@ -633,52 +804,22 @@ window.__ModuleLoader__.load({
       g.fillStyle = nebula;
       g.beginPath(); g.arc(mid, mid, r * 2.2, 0, Math.PI * 2); g.fill();
 
-      // 2. 双极喷流（局部 Y 轴，绘制时整体旋转 -32°）
-      const jetLen = r * 2.55;
-      const drawJet = (width, blurPx, alphaMul) => {
-        const grd = g.createLinearGradient(mid, mid - jetLen, mid, mid + jetLen);
-        grd.addColorStop(0.00, rgba(cCyan, 0));
-        grd.addColorStop(0.32, rgba(cCyan, (dark ? 0.36 : 0.22) * alphaMul));
-        grd.addColorStop(0.50, rgba(cWhite, (dark ? 0.96 : 0.78) * alphaMul));
-        grd.addColorStop(0.68, rgba(cCyan, (dark ? 0.36 : 0.22) * alphaMul));
-        grd.addColorStop(1.00, rgba(cCyan, 0));
-        g.save();
-        if (blurPx) g.filter = 'blur(' + blurPx + 'px)';
-        g.strokeStyle = grd;
-        g.lineWidth = width;
-        g.beginPath();
-        g.moveTo(mid, mid - jetLen);
-        g.lineTo(mid, mid + jetLen);
-        g.stroke();
-        g.restore();
-      };
-      /* 外层柔雾：等宽描边会被读成「矩形柱子」，改成从核心向两极张开的狭长锥
-         （核心 2px → 端点 14px），才有喷流发散的真实物理感，顶端也不会像被拦腰切断。 */
-      const drawCone = (halfCore, halfTip, blurPx, alphaMul) => {
-        const grd = g.createLinearGradient(mid, mid - jetLen, mid, mid + jetLen);
-        grd.addColorStop(0.00, rgba(cCyan, 0));
-        grd.addColorStop(0.32, rgba(cCyan, (dark ? 0.36 : 0.22) * alphaMul));
-        grd.addColorStop(0.50, rgba(cWhite, (dark ? 0.96 : 0.78) * alphaMul));
-        grd.addColorStop(0.68, rgba(cCyan, (dark ? 0.36 : 0.22) * alphaMul));
-        grd.addColorStop(1.00, rgba(cCyan, 0));
-        g.save();
-        if (blurPx) g.filter = 'blur(' + blurPx + 'px)';
-        g.fillStyle = grd;
-        g.beginPath();
-        g.moveTo(mid - halfCore, mid);
-        g.lineTo(mid - halfTip, mid - jetLen);
-        g.lineTo(mid + halfTip, mid - jetLen);
-        g.lineTo(mid + halfCore, mid);
-        g.lineTo(mid + halfTip, mid + jetLen);
-        g.lineTo(mid - halfTip, mid + jetLen);
-        g.closePath();
-        g.fill();
-        g.restore();
-      };
-      drawCone(1, 7, 7, 0.55);  // 外层离子喷流柔雾锥（核心 2px → 端点 14px）
-      drawJet(1.5, 0, 1.00);    // 核心高能激波细线（保持直描边）
+      // D5. 4 条偶极磁力线回路（经典苹果形，极淡 0.12 透明度融入深空）
+      g.save();
+      g.translate(mid, mid);
+      g.strokeStyle = rgba(cViolet, dark ? 0.12 : 0.08);
+      g.lineWidth = 0.9;
+      for (const side of [-1, 1]) {
+        for (const span of [0.95, 1.42]) {
+          g.beginPath();
+          g.moveTo(0, -r * 0.18);
+          g.bezierCurveTo(side * r * span * 1.15, -r * span * 0.68, side * r * span * 1.15, r * span * 0.68, 0, r * 0.18);
+          g.stroke();
+        }
+      }
+      g.restore();
 
-      // 3. 紫青双层赤道磁层环
+      // 3. 紫青双层赤道磁层环（内环 blur(3px) 等离子柔光 + 亮线，外环 0.35 克制存在感）
       g.save();
       g.translate(mid, mid);
       g.scale(1, 0.30);
@@ -688,9 +829,6 @@ window.__ModuleLoader__.load({
       ringGrd.addColorStop(0.50, rgba(cCyan, dark ? 0.90 : 0.65));
       ringGrd.addColorStop(0.72, rgba(cViolet, dark ? 0.72 : 0.48));
       ringGrd.addColorStop(1.00, rgba(cViolet, 0));
-      g.strokeStyle = ringGrd;
-      /* 内层主线：先画一条紫青柔光（blur 3px）垫底，再压一条细亮线。
-         纯 1px 几何环看起来像示意图轨道圈，加了这层才像等离子体。 */
       g.lineWidth = 2.6;
       g.strokeStyle = rgba(cViolet, dark ? 0.55 : 0.36);
       g.filter = 'blur(3px)';
@@ -699,14 +837,13 @@ window.__ModuleLoader__.load({
       g.lineWidth = 2.2;
       g.strokeStyle = ringGrd;
       g.beginPath(); g.arc(0, 0, r * 1.15, 0, Math.PI * 2); g.stroke();
-      /* 外层磁层：主板透明度再降一档（0.55 → 0.35），只留存在感不留铁丝感 */
       g.strokeStyle = rgba(cViolet, dark ? 0.42 : 0.28);
       g.lineWidth = 1.0;
       g.globalAlpha = 0.35;
       g.beginPath(); g.arc(0, 0, r * 1.55, 0, Math.PI * 2); g.stroke();
       g.restore();
 
-      // 4. 白青中子星核心
+      // 4. 白青中子星基底核心
       const coreR = Math.max(4, r * 0.09);
       const core = g.createRadialGradient(mid, mid, 0, mid, mid, coreR);
       core.addColorStop(0, rgba(cWhite, 1));
@@ -714,31 +851,201 @@ window.__ModuleLoader__.load({
       core.addColorStop(1, rgba(cCyan, 0));
       g.fillStyle = core;
       g.beginPath(); g.arc(mid, mid, coreR, 0, Math.PI * 2); g.fill();
-
-      return featureLayer;
     }
 
-    /* High 实时脉冲微粒：10 颗光子沿双极喷流向外射出（纯 fillRect，极省 CPU） */
-    function drawPulsarPhotons(px, py, rad, tilt, now, intensity) {
-      if (state.reduced || !ctx2d) return;
-      const jetLen = rad * 2.4;
+    function buildPulsarBundle(r, size, dpr) {
+      const dark = state.dark;
+      const cViolet = dark ? ANCHORS.deep.dark : ANCHORS.deep.light;
+      const cCyan = dark ? ANCHORS.deep.dark2 : ANCHORS.deep.light2;
+      const cWhite = '#F0FDFF';
+      const mid = size / 2;
+
+      const body = makeLayer(size, dpr);
+      const wind = makeLayer(size, Math.min(dpr, 1)); // 柔和风云本就低频渐变，1× DPR 省 55% 显存
+      const jet = makeLayer(size, dpr);
+      const coreS = Math.ceil(r * 0.9);
+      const core = makeLayer(coreS, dpr);
+      if (!body || !wind || !jet || !core) {
+        if (body) disposeCanvas(body.c);
+        if (wind) disposeCanvas(wind.c);
+        if (jet) disposeCanvas(jet.c);
+        if (core) disposeCanvas(core.c);
+        return null;
+      }
+
+      paintPulsarBody(body.g, mid, r, cViolet, cCyan, cWhite, dark);
+
+      // D6. 脉冲星风云（赤道面极淡双色环状星云，逐帧 12s 周期呼吸）
+      const wg = wind.g;
+      wg.save();
+      wg.translate(mid, mid);
+      wg.scale(1, 0.34);
+      const wGrd = wg.createRadialGradient(0, 0, r * 0.55, 0, 0, r * 1.95);
+      wGrd.addColorStop(0.00, rgba(cCyan, 0));
+      wGrd.addColorStop(0.38, rgba(cCyan, dark ? 0.20 : 0.11));
+      wGrd.addColorStop(0.68, rgba(cViolet, dark ? 0.16 : 0.09));
+      wGrd.addColorStop(1.00, rgba(cViolet, 0));
+      wg.fillStyle = wGrd;
+      wg.beginPath(); wg.arc(0, 0, r * 1.95, 0, Math.PI * 2); wg.fill();
+      wg.restore();
+
+      // 喷流独立成层：外层狭长锥柔雾（核心 2px → 端点 14px）+ 核心激波细线
+      const jetLen = r * 2.55;
+      const g = jet.g;
+      const jetGrad = (alphaMul) => {
+        const grd = g.createLinearGradient(mid, mid - jetLen, mid, mid + jetLen);
+        grd.addColorStop(0.00, rgba(cCyan, 0));
+        grd.addColorStop(0.32, rgba(cCyan, (dark ? 0.36 : 0.22) * alphaMul));
+        grd.addColorStop(0.50, rgba(cWhite, (dark ? 0.96 : 0.78) * alphaMul));
+        grd.addColorStop(0.68, rgba(cCyan, (dark ? 0.36 : 0.22) * alphaMul));
+        grd.addColorStop(1.00, rgba(cCyan, 0));
+        return grd;
+      };
+      g.save();
+      g.filter = 'blur(7px)';
+      g.fillStyle = jetGrad(0.55);
+      g.beginPath();
+      g.moveTo(mid - 1, mid);
+      g.lineTo(mid - 7, mid - jetLen);
+      g.lineTo(mid + 7, mid - jetLen);
+      g.lineTo(mid + 1, mid);
+      g.lineTo(mid + 7, mid + jetLen);
+      g.lineTo(mid - 7, mid + jetLen);
+      g.closePath();
+      g.fill();
+      g.restore();
+      g.strokeStyle = jetGrad(1);
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.moveTo(mid, mid - jetLen);
+      g.lineTo(mid, mid + jetLen);
+      g.stroke();
+
+      // 心跳核心光斑 sprite
+      const ch = coreS / 2;
+      const cg = core.g.createRadialGradient(ch, ch, 0, ch, ch, ch);
+      cg.addColorStop(0, rgba(cWhite, 1));
+      cg.addColorStop(0.18, rgba(cCyan, dark ? 0.75 : 0.50));
+      cg.addColorStop(1, rgba(cCyan, 0));
+      core.g.fillStyle = cg;
+      core.g.fillRect(0, 0, coreS, coreS);
+
+      // 光子拖尾 sprite（竖直：头在上亮、尾在下暗），青、紫两色
+      const mkPhoton = (col) => {
+        const p = makeLayer(16, dpr);
+        if (!p) return null;
+        const pg = p.g.createLinearGradient(0, 0, 0, 16);
+        pg.addColorStop(0, rgba(cWhite, 1));
+        pg.addColorStop(0.25, rgba(col, 0.8));
+        pg.addColorStop(1, rgba(col, 0));
+        p.g.fillStyle = pg;
+        p.g.fillRect(6.5, 0, 3, 16);
+        return p.c;
+      };
+      const phCyan = mkPhoton(cCyan);
+      const phViolet = mkPhoton(cViolet);
+
+      const rnd = mulberry32(0x5EED + size);
+      const photons = new Float32Array(22 * 3); // [phaseOffset, speedMul, lenMul]
+      for (let i = 0; i < 22; i++) {
+        const tier = i % 3;
+        photons[i * 3] = rnd();
+        photons[i * 3 + 1] = [0.75, 1.0, 1.45][tier];
+        photons[i * 3 + 2] = [0.7, 1.0, 1.5][tier];
+      }
+
+      return {
+        key: 'deep:' + size + '@' + dpr + '|' + (dark ? 'd' : 'l'),
+        size, r, coreS, jetLen, cCyan,
+        layers: { body: body.c, wind: wind.c, jet: jet.c, core: core.c, phCyan, phViolet },
+        photons,
+      };
+    }
+
+    const DEG = Math.PI / 180;
+    function drawPulsar(B, px, py, now, dtSec, intensity, appearA, sz) {
+      const L = B.layers, s = sz / B.size;
+      const tempo = clamp01(((state.thrust || 1) - 1) / 0.85);
+      const dark = state.dark, add = dark ? 'lighter' : 'source-over';
+      const lightMul = dark ? 1 : 0.6;
+      const baseA = clamp01(intensity * appearA);
+
+      // 心跳相位累加（变速不跳相）：空闲 1.4s → 生成中 0.9s
+      const period = lerp(1.4, 0.9, tempo);
+      state.pulsePhase = ((state.pulsePhase || 0) + dtSec / period) % 1;
+      const ph = state.pulsePhase;
+      const beat = ph < 0.08 ? ph / 0.08 : Math.exp(-(ph - 0.08) * 6);
+      const sweep = state.reduced ? 0 : Math.sin(now / 9000 * Math.PI * 2) * 7 * DEG;
+
       ctx2d.save();
       ctx2d.translate(px, py);
-      ctx2d.rotate(tilt);
-      ctx2d.fillStyle = state.dark ? '#CFFAFE' : '#0891B2';
-      for (let i = 0; i < 10; i++) {
-        const dir = i % 2 === 0 ? -1 : 1;
-        const phase = ((now * 0.00045 * (state.thrust || 1)) + i * 0.19) % 1;
-        const y = dir * (8 + phase * jetLen);
-        const a = Math.sin(phase * Math.PI) * 0.85 * intensity;
-        ctx2d.globalAlpha = clamp01(a);
-        ctx2d.fillRect(-0.8, y - 3, 1.6, 6);
+
+      // 1. 本体（星云 / 偶极磁力线 / 磁层环 / 核心底）
+      ctx2d.rotate(PULSAR_TILT);
+      ctx2d.globalAlpha = baseA;
+      ctx2d.drawImage(L.body, -sz / 2, -sz / 2, sz, sz);
+
+      // 2. D6 脉冲星风云（12s 周期呼吸 0.50–0.70）
+      if (L.wind && state.quality >= 1) {
+        const wPulse = 0.60 + 0.10 * Math.sin(now / 12000 * Math.PI * 2);
+        ctx2d.globalCompositeOperation = add;
+        ctx2d.globalAlpha = clamp01(baseA * wPulse * lightMul);
+        ctx2d.drawImage(L.wind, -sz / 2, -sz / 2, sz, sz);
       }
+
+      // 3. 喷流：灯塔扫束 + 心跳增亮 ≤ 18%
+      ctx2d.rotate(sweep);
+      ctx2d.globalCompositeOperation = add;
+      ctx2d.globalAlpha = clamp01(baseA * (0.86 + 0.18 * beat));
+      ctx2d.drawImage(L.jet, -sz / 2, -sz / 2, sz, sz);
+
+      // 4. 光子流（22 颗 / Q1 11 颗 / Q0 0 颗，跟随扫束角度）
+      const q = state.quality;
+      const n = state.reduced ? 0 : (q >= 2 ? 22 : q === 1 ? 11 : 0);
+      const jl = B.jetLen * s;
+      for (let i = 0; i < n; i++) {
+        const o = B.photons[i * 3], sp = B.photons[i * 3 + 1], lm = B.photons[i * 3 + 2];
+        const t = (o + now * 0.00042 * sp * (1 + 0.8 * tempo)) % 1;
+        const dir = i & 1 ? 1 : -1;
+        const len = 7 * lm * s;
+        const y = dir * (6 * s + t * jl);
+        ctx2d.globalAlpha = clamp01(Math.sin(t * Math.PI) * 0.85 * baseA * lightMul);
+        const img = t > 0.6 ? L.phViolet : L.phCyan;
+        if (!img) continue;
+        if (dir < 0) ctx2d.drawImage(img, -1.5, y, 3, len);
+        else {
+          ctx2d.save();
+          ctx2d.scale(1, -1);
+          ctx2d.drawImage(img, -1.5, -y, 3, len);
+          ctx2d.restore();
+        }
+      }
+      ctx2d.rotate(-sweep);
+
+      // 5. D3 激波环：赤道面，每次心跳向外扩散一次（alpha ≤ 0.35）
+      if (q >= 1 && !state.reduced) {
+        const e = easeOutCubic(ph);
+        const rr = B.r * s * (0.35 + 2.6 * e);
+        ctx2d.globalAlpha = clamp01(0.35 * (1 - ph) * (1 - ph) * baseA * lightMul);
+        ctx2d.strokeStyle = B.cCyan;
+        ctx2d.lineWidth = 1;
+        ctx2d.beginPath();
+        ctx2d.ellipse(0, 0, rr, rr * 0.30, 0, 0, Math.PI * 2);
+        ctx2d.stroke();
+      }
+
+      // 6. 心跳核心：缩放 1→1.18，亮度跟随
+      const cs = B.coreS * s * (1 + 0.18 * beat);
+      ctx2d.globalAlpha = clamp01(baseA * (0.75 + 0.25 * beat) * (dark ? 1 : 0.72));
+      ctx2d.drawImage(L.core, -cs / 2, -cs / 2, cs, cs);
+
       ctx2d.restore();
       ctx2d.globalAlpha = 1;
+      ctx2d.globalCompositeOperation = 'source-over';
     }
 
     // 精准隐藏宿主会话区自带的底层背景画布，绝不误伤图表/Mermaid/PDF/编辑器等业务 canvas
+    // 每个已测量的 canvas 记入 checkedCanvases WeakSet，避免生成期间每 120ms 强制同步布局
     function hideHostBgCanvases() {
       const list = document.querySelectorAll('canvas');
       const vw = window.innerWidth || 1280;
@@ -746,10 +1053,12 @@ window.__ModuleLoader__.load({
       for (const c of list) {
         if (c === canvas || c.id === 'voyage-canvas') continue;
         if (c.hasAttribute('data-voyage-bg-hidden')) continue;
+        if (state.checkedCanvases.has(c)) continue;
         const cls = typeof c.className === 'string' ? c.className : '';
         const isNamedBg = /(?:^|_|-)canvas\b|backdrop|bgCanvas/i.test(cls);
         let isBehind = false;
         let coversMain = false;
+        let measured = false;
         if (typeof getComputedStyle === 'function') {
           try {
             const cs = getComputedStyle(c);
@@ -759,6 +1068,7 @@ window.__ModuleLoader__.load({
         if (typeof c.getBoundingClientRect === 'function') {
           try {
             const r = c.getBoundingClientRect();
+            measured = r.width > 0 || r.height > 0;
             coversMain = (r.width === 0 && r.height === 0 && isNamedBg) || (r.width * r.height >= vw * vh * 0.35);
           } catch (e) { /* noop */ }
         }
@@ -766,6 +1076,7 @@ window.__ModuleLoader__.load({
           c.setAttribute('data-voyage-bg-hidden', '1');
           state.hiddenCanvases.add(c);
         }
+        if (measured || isNamedBg) state.checkedCanvases.add(c);
       }
     }
 
@@ -863,8 +1174,10 @@ window.__ModuleLoader__.load({
       canvas.width = Math.round(W * dpr);
       canvas.height = Math.round(H * dpr);
       ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-      arcKey = '';
-      disposeCanvas(featureLayer); featureLayer = null; featureKey = '';
+      disposeCanvas(arcLayer); arcLayer = null; arcKey = '';
+      disposeCanvas(dustLayer); dustLayer = null; dustKey = '';
+      disposeCanvas(flareLayer); flareLayer = null; flareKey = '';
+      disposeAllBundles();
       // 跨屏/跨 DPR 迁移时必须重建 sprite，否则沿用旧 DPR 的位图会糊
       if (starSprites && starSprites.c) disposeCanvas(starSprites.c);
       starSprites = null; starSpritesKey = '';
@@ -926,129 +1239,411 @@ window.__ModuleLoader__.load({
       return arcLayer;
     }
 
-    /* 事件视界预渲染层：实色视界暗盘 + 引力折弯背盘光拱 + 倾斜多普勒吸积盘。
-       暗盘是「实色」的，所以它能真正挡住后方星尘（这是 screen 混合模式做不到的）。 */
-    function ensureRingLayer(ringR) {
-      const r = Math.max(28, Math.round(ringR));
-      const dpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
-      const size = Math.ceil(r * 5.2);
-      const key = 'horizon:' + size + '@' + dpr + '|' + (state.dark ? 'd' : 'l');
-      if (featureLayer && key === featureKey) return featureLayer;
-      const g = allocFeature(key, size, dpr);
-      if (!g) return null;
-
-      const mid = size / 2;
-      const dark = state.dark;
-      const cCore = dark ? RING_COLOR.darkCore : RING_COLOR.lightCore;
-      const cMid = dark ? RING_COLOR.darkMid : RING_COLOR.lightMid;
-      const cOut = dark ? RING_COLOR.darkOuter : RING_COLOR.lightOuter;
-
-      // A. 远场等离子红橙大气辉光（体积光感）
-      const halo = g.createRadialGradient(mid, mid, r * 0.75, mid, mid, r * 2.45);
-      halo.addColorStop(0, rgba(cMid, 0));
-      halo.addColorStop(0.22, rgba(cMid, dark ? 0.30 : 0.16));
-      halo.addColorStop(0.50, rgba(cOut, dark ? 0.12 : 0.06));
-      halo.addColorStop(1, rgba(cOut, 0));
-      g.fillStyle = halo;
-      g.beginPath(); g.arc(mid, mid, r * 2.45, 0, Math.PI * 2); g.fill();
-
-      // B. 背面吸积盘被引力折弯成的完整闭合光拱（柔和外晕 + 亮内弧）
-      const archGrd = g.createLinearGradient(mid - r * 1.15, mid, mid + r * 1.15, mid);
-      archGrd.addColorStop(0, rgba(cCore, dark ? 0.92 : 0.75));
-      archGrd.addColorStop(0.42, rgba(cMid, dark ? 0.68 : 0.50));
-      archGrd.addColorStop(1, rgba(cOut, dark ? 0.24 : 0.18));
-
-      g.save();
-      g.filter = 'blur(5px)';
-      g.strokeStyle = archGrd;
-      g.lineWidth = 5;
-      g.beginPath(); g.arc(mid, mid, r * 1.03, 0, Math.PI * 2); g.stroke();
-      g.restore();
-
-      g.strokeStyle = archGrd;
-      g.lineWidth = 1.6;
-      g.beginPath(); g.arc(mid, mid, r * 1.01, Math.PI * 1.02, Math.PI * 1.98); g.stroke();
-      g.strokeStyle = rgba(cMid, dark ? 0.35 : 0.22);
-      g.lineWidth = 1.0;
-      g.beginPath(); g.arc(mid, mid, r * 1.03, Math.PI * 0.06, Math.PI * 0.94); g.stroke();
-
-      // C. 事件视界纯黑实心奇点（彻底遮挡后方星尘）
-      g.fillStyle = dark ? '#020206' : '#ECE5DC';
-      g.beginPath(); g.arc(mid, mid, r * 0.95, 0, Math.PI * 2); g.fill();
-
-      // D. 1px 白热光子环（紧贴视界边缘）
-      const photon = g.createLinearGradient(mid - r, mid, mid + r, mid);
-      photon.addColorStop(0, rgba(cCore, dark ? 0.95 : 0.72));
-      photon.addColorStop(0.55, rgba(cMid, dark ? 0.58 : 0.42));
-      photon.addColorStop(1, rgba(cOut, dark ? 0.22 : 0.15));
-      g.strokeStyle = photon;
-      g.lineWidth = 1.1;
-      g.beginPath(); g.arc(mid, mid, r * 0.965, 0, Math.PI * 2); g.stroke();
-
-      // E. 三层嵌套前景椭圆吸积盘（完整柔和衰减，绝不生硬截断）
-      const drawDiskBand = (radiusScale, width, alphaMul, blurPx) => {
-        const rad = r * radiusScale;
-        g.save();
-        if (blurPx > 0) g.filter = 'blur(' + blurPx + 'px)';
-        g.translate(mid, mid);
-        g.scale(1, 0.25); // 透视压扁椭圆盘面
-        /* 渐变必须在 translate 之后、用相对坐标创建：
-           渐变坐标是「填充时刻的 CTM」解释的，先建绝对坐标再 translate
-           会把整条渐变推到右半边，左侧 arc 全落进 0% 的透明区（只剩一截亮尾巴）。 */
-        const grd = g.createLinearGradient(-rad * 1.1, 0, rad * 1.1, 0);
-        grd.addColorStop(0.00, rgba(cOut, 0));
-        grd.addColorStop(0.14, rgba(cMid, dark ? 0.55 * alphaMul : 0.38 * alphaMul));
-        grd.addColorStop(0.30, rgba(cCore, dark ? 0.98 * alphaMul : 0.80 * alphaMul));
-        grd.addColorStop(0.58, rgba(cMid, dark ? 0.72 * alphaMul : 0.52 * alphaMul));
-        grd.addColorStop(0.84, rgba(cOut, dark ? 0.32 * alphaMul : 0.20 * alphaMul));
-        grd.addColorStop(1.00, rgba(cOut, 0));
-        g.strokeStyle = grd;
-        g.lineWidth = width;
-        g.lineCap = 'round';
-        // 前半弧横跨视界前方，两端平滑融进背面光拱
-        g.beginPath();
-        g.arc(0, 0, rad, -0.18, Math.PI + 0.18);
-        g.stroke();
-        g.restore();
-      };
-
-      drawDiskBand(1.78, 16, 0.45, 7);   // 外层红移等离子柔雾盘
-      drawDiskBand(1.48, 7.5, 0.82, 2);  // 中层炽金主吸积盘
-      drawDiskBand(1.24, 2.4, 1.00, 0);  // 内层白热高速流丝
-
-      return featureLayer;
+    // 星辰坠入事件视界瞬间的 X 射线微光环缓冲（固定 6 槽 [dx, dy, t0]，零每帧分配）
+    const MAX_INFALL_GLINTS = 6;
+    const horizonFlashes = new Float32Array(MAX_INFALL_GLINTS * 3);
+    let horizonFlashIdx = 0;
+    function pushHorizonGlint(dx, dy, now) {
+      const base = horizonFlashIdx * 3;
+      horizonFlashes[base] = dx;
+      horizonFlashes[base + 1] = dy;
+      horizonFlashes[base + 2] = now;
+      horizonFlashIdx = (horizonFlashIdx + 1) % MAX_INFALL_GLINTS;
     }
 
-    /* 事件视界实时绕盘等离子流粒：18 颗开普勒差动旋转，
-       只画视界前方半周，左侧（迎面）白热、右侧（远离）暗红。零离屏开销。 */
-    function drawAccretionFlow(cx, cy, ringR, tilt, phase, intensity) {
-      if (state.reduced || !intensity) return;
+    /* ───────── Max（horizon）卡冈图雅黑洞：弯曲时空井 + 真 3D 旋转螺旋吸积盘 + 蓝白 ISCO 光子环 + 聚束耀斑热斑 ─────────
+       设计区分：-22° 宽幅旋转涡盘（2.25r）+ 漆黑奇点（#010104）+ 蓝白临界内环→熔岩橙→深绯红移 + 弯曲时空测地线，
+       与 Medium 日全食（正圆对称、珍珠白/香槟金静谧日冕 + 6 芒星芒）和 High 脉冲星（双极扫束）彻底区分。 */
+    function buildRingBundle(r, size, dpr) {
       const dark = state.dark;
-      const t = phase;
+      const cIsco = dark ? '#E0F2FE' : '#FFF7ED';                      // 极高能蓝白 ISCO 临界内缘
+      const cCore = dark ? RING_COLOR.darkCore : RING_COLOR.lightCore; // #FFF6DE
+      const cMid  = dark ? '#FF7A1A' : RING_COLOR.lightMid;            // 炽烈熔岩橙
+      const cOut  = dark ? '#E11D48' : RING_COLOR.lightOuter;          // 深绯红移尾焰
+      const mid = size / 2;
+
+      const back = makeLayer(size, dpr);
+      // 显存瘦身：frontDisk 仅需横向窄条带（-68% 显存），photon 仅需 3.2r 小方框（-67% 显存），
+      // swirl 带 blur(1.8px) 用 1× DPR（-55% 显存），整体显存砍半且锐度零损失。
+      const frontH = Math.max(24, Math.ceil(r * 1.8));
+      const frontC = document.createElement('canvas');
+      frontC.width = Math.max(1, Math.round(size * dpr));
+      frontC.height = Math.max(1, Math.round(frontH * dpr));
+      const fg = frontC.getContext && frontC.getContext('2d');
+      if (fg) fg.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const swirl = makeLayer(size, Math.min(dpr, 1));
+      const photonSize = Math.ceil(r * 3.2);
+      const photon = makeLayer(photonSize, dpr);
+      if (!back || !fg || !swirl || !photon) {
+        if (back) disposeCanvas(back.c);
+        disposeCanvas(frontC);
+        if (swirl) disposeCanvas(swirl.c);
+        if (photon) disposeCanvas(photon.c);
+        return null;
+      }
+
+      // ── 1. back 层：深绯红移晕 + 弯曲时空引力井测地线网格 + 引力透镜上下双拱 ──
+      const bg = back.g;
+      const halo = bg.createRadialGradient(mid - r * 0.18, mid, r * 0.72, mid, mid, r * 2.60);
+      halo.addColorStop(0.00, rgba(cMid, 0));
+      halo.addColorStop(0.24, rgba(cMid, dark ? 0.28 : 0.14));
+      halo.addColorStop(0.55, rgba(cOut, dark ? 0.15 : 0.06));
+      halo.addColorStop(1.00, rgba(cOut, 0));
+      bg.fillStyle = halo;
+      bg.beginPath(); bg.arc(mid, mid, r * 2.60, 0, Math.PI * 2); bg.fill();
+
+      // H0. 弯曲时空引力井测地线网格（仅深色，极淡 0.08–0.11，逐帧 0 开销）
+      if (dark) {
+        bg.save();
+        bg.translate(mid, mid);
+        // 3 圈逐渐向视界收缩的引力等势细环
+        for (let k = 0; k < 3; k++) {
+          const gr = r * (1.35 + k * 0.48);
+          bg.strokeStyle = rgba(k === 0 ? cMid : cOut, 0.10 - k * 0.025);
+          bg.lineWidth = 0.75;
+          bg.beginPath(); bg.ellipse(0, 0, gr, gr * 0.42, 0, 0, Math.PI * 2); bg.stroke();
+        }
+        // 12 条向心折弯的时空测地线（弯曲坠向视界）
+        bg.lineWidth = 0.7;
+        for (let k = 0; k < 12; k++) {
+          const a = (k / 12) * Math.PI * 2;
+          const x0 = Math.cos(a) * r * 2.55, y0 = Math.sin(a) * r * 1.45;
+          const cx1 = Math.cos(a + 0.32) * r * 1.55, cy1 = Math.sin(a + 0.32) * r * 0.95;
+          const x1 = Math.cos(a + 0.55) * r * 1.02, y1 = Math.sin(a + 0.55) * r * 1.02;
+          const lGrd = bg.createLinearGradient(x0, y0, x1, y1);
+          lGrd.addColorStop(0, rgba(cOut, 0));
+          lGrd.addColorStop(0.55, rgba(cOut, 0.09));
+          lGrd.addColorStop(1, rgba(cMid, 0.14));
+          bg.strokeStyle = lGrd;
+          bg.beginPath(); bg.moveTo(x0, y0); bg.quadraticCurveTo(cx1, cy1, x1, y1); bg.stroke();
+        }
+        bg.restore();
+      }
+
+      // 引力透镜上下双拱（上主拱明亮清晰，下副像克制微现）
+      const archGrd = bg.createLinearGradient(mid - r * 1.25, mid, mid + r * 1.25, mid);
+      archGrd.addColorStop(0.00, rgba(cCore, dark ? 0.98 : 0.75));
+      archGrd.addColorStop(0.36, rgba(cMid,  dark ? 0.74 : 0.50));
+      archGrd.addColorStop(1.00, rgba(cOut,  dark ? 0.28 : 0.18));
+
+      bg.save();
+      bg.filter = 'blur(5px)';
+      bg.strokeStyle = archGrd;
+      bg.lineWidth = 5.5;
+      bg.beginPath(); bg.arc(mid, mid, r * 1.06, Math.PI * 1.02, Math.PI * 1.98); bg.stroke();
+      bg.lineWidth = 3.2;
+      bg.globalAlpha = 0.58;
+      bg.beginPath(); bg.arc(mid, mid, r * 1.04, Math.PI * 0.06, Math.PI * 0.94); bg.stroke();
+      bg.restore();
+
+      bg.strokeStyle = archGrd;
+      bg.lineWidth = 1.75;
+      bg.beginPath(); bg.arc(mid, mid, r * 1.02, Math.PI * 1.02, Math.PI * 1.98); bg.stroke();
+      bg.strokeStyle = rgba(cMid, dark ? 0.40 : 0.22);
+      bg.lineWidth = 1.1;
+      bg.beginPath(); bg.arc(mid, mid, r * 1.03, Math.PI * 0.08, Math.PI * 0.92); bg.stroke();
+
+      // ── 2. frontDisk 层：宽幅三层不对称多普勒前景吸积盘（窄条带 size × frontH，横向延展至 2.25r） ──
+      const frontMidY = frontH / 2;
+      const drawDiskBand = (radiusScale, width, alphaMul, blurPx) => {
+        const rad = r * radiusScale;
+        fg.save();
+        if (blurPx > 0) fg.filter = 'blur(' + blurPx + 'px)';
+        fg.translate(mid, frontMidY);
+        fg.scale(1, 0.23);
+        const grd = fg.createLinearGradient(-rad * 1.12, 0, rad * 1.12, 0);
+        grd.addColorStop(0.00, rgba(cOut,  0));
+        grd.addColorStop(0.12, rgba(cMid,  (dark ? 0.58 : 0.36) * alphaMul));
+        grd.addColorStop(0.26, rgba(cCore, (dark ? 1.00 : 0.80) * alphaMul));
+        grd.addColorStop(0.50, rgba(cMid,  (dark ? 0.74 : 0.50) * alphaMul));
+        grd.addColorStop(0.78, rgba(cOut,  (dark ? 0.44 : 0.24) * alphaMul));
+        grd.addColorStop(1.00, rgba(cOut,  0));
+        fg.strokeStyle = grd;
+        fg.lineWidth = width;
+        fg.lineCap = 'round';
+        fg.beginPath(); fg.arc(0, 0, rad, -0.20, Math.PI + 0.20); fg.stroke();
+        fg.restore();
+      };
+      drawDiskBand(2.25, 18,  0.42, 7);   // 外层深绯红移等离子柔雾盘
+      drawDiskBand(1.74, 8.0, 0.82, 2);   // 中层炽橙主吸积盘
+      drawDiskBand(1.30, 2.5, 1.00, 0);   // 内层白热高速流丝
+
+      // ── 3. swirl 层：正圆对数螺旋等离子涡纹（绘制时压扁成椭圆并绕心自转，呈现真实流体卷入） ──
+      const sg = swirl.g;
+      sg.save();
+      sg.translate(mid, mid);
+      const sRnd = mulberry32(0x5A1B + size);
+      sg.filter = 'blur(1.8px)';
+      for (let arm = 0; arm < 14; arm++) {
+        const startAng = (arm / 14) * Math.PI * 2 + sRnd() * 0.3;
+        const rStart = r * (1.12 + sRnd() * 0.25);
+        const rEnd = r * (1.85 + sRnd() * 0.48);
+        const spanAng = 1.1 + sRnd() * 1.1;
+        const col = arm % 3 === 0 ? cCore : (arm % 3 === 1 ? cMid : cOut);
+        sg.strokeStyle = rgba(col, dark ? (0.16 + sRnd() * 0.22) : (0.10 + sRnd() * 0.12));
+        sg.lineWidth = 1.2 + sRnd() * 2.4;
+        sg.beginPath();
+        const steps = 14;
+        for (let st = 0; st <= steps; st++) {
+          const u = st / steps;
+          const a = startAng + u * spanAng;
+          const rad = lerp(rStart, rEnd, u);
+          const px = Math.cos(a) * rad, py = Math.sin(a) * rad;
+          if (st === 0) sg.moveTo(px, py); else sg.lineTo(px, py);
+        }
+        sg.stroke();
+      }
+      sg.restore();
+
+      // ── 4. photon 层：极高能蓝白 ISCO 临界内光子环 + 左侧多普勒聚束亮斑（紧凑 3.2r 方框） ──
+      const pg = photon.g;
+      const pMid = photonSize / 2;
+      const iscoGrd = pg.createLinearGradient(pMid - r, pMid, pMid + r, pMid);
+      iscoGrd.addColorStop(0.00, rgba(cIsco, dark ? 0.96 : 0.72));
+      iscoGrd.addColorStop(0.28, rgba(cCore, dark ? 0.85 : 0.62));
+      iscoGrd.addColorStop(0.60, rgba(cMid,  dark ? 0.48 : 0.30));
+      iscoGrd.addColorStop(1.00, rgba(cOut,  dark ? 0.16 : 0.10));
+      pg.strokeStyle = iscoGrd;
+      pg.lineWidth = 1.35;
+      pg.beginPath(); pg.arc(pMid, pMid, r * 0.962, 0, Math.PI * 2); pg.stroke();
+      const hotSpot = pg.createRadialGradient(pMid - r * 0.97, pMid, 0, pMid - r * 0.97, pMid, r * 0.48);
+      hotSpot.addColorStop(0.00, rgba(cIsco, dark ? 0.92 : 0.58));
+      hotSpot.addColorStop(0.24, rgba(cCore, dark ? 0.68 : 0.38));
+      hotSpot.addColorStop(0.55, rgba(cMid,  dark ? 0.26 : 0.14));
+      hotSpot.addColorStop(1.00, rgba(cMid,  0));
+      pg.fillStyle = hotSpot;
+      pg.beginPath(); pg.arc(pMid - r * 0.97, pMid, r * 0.48, 0, Math.PI * 2); pg.fill();
+
+      // ── 5. 预渲染等离子拖尾 sprite（20×6）+ 耀斑热斑 sprite（28×12） ──
+      const mkStreak = (headCol, tailCol) => {
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(20 * dpr));
+        c.height = Math.max(1, Math.round(6 * dpr));
+        const g2 = c.getContext && c.getContext('2d');
+        if (!g2) { disposeCanvas(c); return null; }
+        g2.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const grd = g2.createLinearGradient(0, 3, 20, 3);
+        grd.addColorStop(0.00, rgba(tailCol, 0));
+        grd.addColorStop(0.65, rgba(tailCol, 0.72));
+        grd.addColorStop(1.00, rgba(headCol, 1));
+        g2.fillStyle = grd;
+        g2.beginPath(); g2.ellipse(10, 3, 9.5, 1.35, 0, 0, Math.PI * 2); g2.fill();
+        return c;
+      };
+      const streakHot = mkStreak(cIsco, cMid);
+      const streakRed = mkStreak(cMid, cOut);
+
+      // 内轨高速聚束耀斑热斑 sprite（28×12，拖长椭圆形强光团）
+      let knotC = document.createElement('canvas');
+      knotC.width = Math.max(1, Math.round(28 * dpr));
+      knotC.height = Math.max(1, Math.round(12 * dpr));
+      const kg = knotC.getContext && knotC.getContext('2d');
+      if (kg) {
+        kg.setTransform(dpr, 0, 0, dpr, 0, 0);
+        kg.save();
+        kg.translate(14, 6);
+        kg.scale(2.2, 0.9);
+        const kGrd = kg.createRadialGradient(0, 0, 0, 0, 0, 6);
+        kGrd.addColorStop(0.00, rgba(cIsco, 1));
+        kGrd.addColorStop(0.28, rgba(cCore, 0.88));
+        kGrd.addColorStop(0.62, rgba(cMid, 0.42));
+        kGrd.addColorStop(1.00, rgba(cOut, 0));
+        kg.fillStyle = kGrd;
+        kg.beginPath(); kg.arc(0, 0, 6, 0, Math.PI * 2); kg.fill();
+        kg.restore();
+      } else {
+        disposeCanvas(knotC);
+        knotC = null;
+      }
+
+      // ── 6. 28 颗拖尾粒子（22 颗前景开普勒吸积流 + 6 颗上引力拱掠过微粒） ──
+      const rnd = mulberry32(0xB1AC + size);
+      const particles = new Float32Array(28 * 4); // [orbitMul, speed, phase0, isArch]
+      for (let i = 0; i < 28; i++) {
+        const isArch = i >= 22 ? 1 : 0;
+        const lane = i % 6;
+        particles[i * 4]     = isArch ? (1.02 + rnd() * 0.08) : (1.16 + lane * 0.18 + rnd() * 0.08);
+        particles[i * 4 + 1] = isArch ? (0.85 + rnd() * 0.35) : (1.55 - lane * 0.16);
+        particles[i * 4 + 2] = rnd() * Math.PI * 2;
+        particles[i * 4 + 3] = isArch;
+      }
+
+      return {
+        key: 'horizon:' + size + '@' + dpr + '|' + (dark ? 'd' : 'l'),
+        size, r, frontH, photonSize, cIsco, cCore, cMid, cOut,
+        layers: { back: back.c, frontDisk: frontC, swirl: swirl.c, photon: photon.c, streakHot, streakRed, knot: knotC },
+        particles,
+      };
+    }
+
+    function drawBlackHole(B, cx, cy, now, dtSec, intensity, appearA, sz) {
+      const L = B.layers, s = sz / B.size;
+      const tempo = clamp01(((state.thrust || 1) - 1) / 0.85);
+      const dark = state.dark, add = dark ? 'lighter' : 'source-over';
+      const baseA = clamp01(intensity * appearA);
+      const rr = B.r * s;
+      const q = state.quality;
+      const phase = state.flowPhase || 0;
+      const rot = state.reduced ? HOLE_TILT : (HOLE_TILT + Math.sin(now / 9000) * 0.045);
+
       ctx2d.save();
       ctx2d.translate(cx, cy);
-      ctx2d.rotate(tilt);
-      for (let i = 0; i < 18; i++) {
-        const orbitR = ringR * (1.16 + (i % 6) * 0.13);
-        const speed = 1.45 - (i % 6) * 0.15; // 开普勒差动旋转：越靠内转得越快
-        const ang = (t * speed + i * 1.618) % (Math.PI * 2);
-        // 只绘制位于黑洞前方半周（sin(ang) > -0.15）的流粒，后方被视界自然遮挡
-        if (Math.sin(ang) < -0.15) continue;
-        const x = Math.cos(ang) * orbitR;
-        const y = Math.sin(ang) * orbitR * 0.25;
-        // 多普勒效应：左侧（x < 0）亮白，右侧（x > 0）暗红橙
-        const doppler = clamp01(0.55 - (x / (ringR * 2.2)));
-        const a = (0.28 + 0.62 * doppler) * Math.sin(clamp01((Math.sin(ang) + 0.15) / 1.15) * Math.PI) * intensity;
-        ctx2d.fillStyle = doppler > 0.55
-          ? (dark ? '#FFF4D6' : '#EA580C')
-          : (dark ? '#FF8B3D' : '#BE123C');
-        ctx2d.globalAlpha = clamp01(a);
+      ctx2d.rotate(rot);
+
+      // 1. 底层：红移晕 + 弯曲时空测地线引力井 + 引力透镜上下双拱
+      const bodyOp = (0.88 + 0.08 * Math.sin(2 * Math.PI * (now / 1000) / RING_PERIOD_S)) * baseA;
+      ctx2d.globalAlpha = clamp01(bodyOp);
+      ctx2d.drawImage(L.back, -sz / 2, -sz / 2, sz, sz);
+
+      // 2. 真 3D 后半圈旋转螺旋吸积涡盘（位于黑洞奇点背后，被视界真实遮挡）
+      const swirlAng = state.reduced ? 0 : (phase * 0.42);
+      if (q >= 2 && L.swirl) {
+        ctx2d.save();
         ctx2d.beginPath();
-        ctx2d.ellipse(x, y, 2.2 + doppler * 2.6, 0.85, 0, 0, Math.PI * 2);
-        ctx2d.fill();
+        ctx2d.rect(-sz / 2, -sz / 2, sz, sz / 2);
+        ctx2d.clip();
+        ctx2d.scale(1, 0.23);
+        ctx2d.rotate(swirlAng);
+        ctx2d.globalCompositeOperation = add;
+        ctx2d.globalAlpha = clamp01(baseA * (dark ? 0.55 : 0.35));
+        ctx2d.drawImage(L.swirl, -sz / 2, -sz / 2, sz, sz);
+        ctx2d.restore();
       }
+
+      // 3. 绝对漆黑事件视界奇点（实心遮挡后半盘与背景星尘）
+      ctx2d.globalCompositeOperation = 'source-over';
+      ctx2d.globalAlpha = clamp01(appearA);
+      ctx2d.fillStyle = dark ? '#010104' : '#ECE5DC';
+      ctx2d.beginPath();
+      ctx2d.arc(0, 0, rr * 0.95, 0, Math.PI * 2);
+      ctx2d.fill();
+
+      // 4. 蓝白 ISCO 临界光子环 + 左侧多普勒迎面亮斑微闪烁（紧凑 photonSize 方框）
+      const shimmer = 0.82 + 0.18 * Math.sin(now * (0.0048 + 0.0032 * tempo));
+      const pSz = B.photonSize * s;
+      ctx2d.globalCompositeOperation = add;
+      ctx2d.globalAlpha = clamp01(baseA * shimmer * (dark ? 1 : 0.65));
+      ctx2d.drawImage(L.photon, -pSz / 2, -pSz / 2, pSz, pSz);
+
+      // 5. 宽幅前景吸积盘（窄条带 sz × fH）+ 真 3D 前半圈旋转螺旋涡盘（横跨黑洞前方）
+      const fH = B.frontH * s;
+      ctx2d.globalCompositeOperation = 'source-over';
+      ctx2d.globalAlpha = clamp01(bodyOp);
+      ctx2d.drawImage(L.frontDisk, -sz / 2, -fH / 2, sz, fH);
+
+      if (q >= 1 && L.swirl) {
+        ctx2d.save();
+        ctx2d.beginPath();
+        ctx2d.rect(-sz / 2, -rr * 0.04, sz, sz / 2 + rr * 0.04);
+        ctx2d.clip();
+        ctx2d.scale(1, 0.23);
+        ctx2d.rotate(swirlAng);
+        ctx2d.globalCompositeOperation = add;
+        ctx2d.globalAlpha = clamp01(baseA * (dark ? 0.78 : 0.45));
+        ctx2d.drawImage(L.swirl, -sz / 2, -sz / 2, sz, sz);
+        ctx2d.restore();
+      }
+
+      // 6. 内轨 3 团多普勒聚束耀斑热斑（高速狂飙：左侧迎面爆亮、右侧红移暗淡）
+      const nKnots = state.reduced ? 0 : (q >= 2 ? 3 : q === 1 ? 2 : 0);
+      if (nKnots && L.knot) {
+        ctx2d.globalCompositeOperation = add;
+        for (let k = 0; k < nKnots; k++) {
+          const kr = rr * (1.18 + k * 0.11);
+          const kAng = (phase * (2.35 - k * 0.28) + k * 2.094) % (Math.PI * 2);
+          if (Math.sin(kAng) < -0.10) continue; // 绕到视界后方隐没
+          const kx = Math.cos(kAng) * kr;
+          const ky = Math.sin(kAng) * kr * 0.23;
+          const kvx = -Math.sin(kAng) * kr;
+          const kvy = Math.cos(kAng) * kr * 0.23;
+          const beaming = clamp01(0.62 - (kx / (rr * 1.9)));
+          const vis = Math.sin(clamp01((Math.sin(kAng) + 0.10) / 1.10) * Math.PI);
+          const ka = (0.18 + 0.82 * beaming * beaming) * vis * baseA * (dark ? 1 : 0.55);
+          if (ka < 0.03) continue;
+          const kw = (18 + 16 * beaming) * s, kh = (6.5 + 4.5 * beaming) * s;
+          ctx2d.save();
+          ctx2d.translate(kx, ky);
+          ctx2d.rotate(Math.atan2(kvy, kvx));
+          ctx2d.globalAlpha = clamp01(ka);
+          ctx2d.drawImage(L.knot, -kw / 2, -kh / 2, kw, kh);
+          ctx2d.restore();
+        }
+      }
+
+      // 7. 28 颗开普勒拖尾流粒 + 上引力拱掠过微粒
+      const n = state.reduced ? 0 : (q >= 2 ? 28 : q === 1 ? 14 : 0);
+      const P = B.particles;
+      ctx2d.globalCompositeOperation = add;
+      for (let i = 0; i < n; i++) {
+        const oMul = P[i * 4], spd = P[i * 4 + 1], p0 = P[i * 4 + 2], isArch = P[i * 4 + 3];
+        const ang = (phase * spd + p0) % (Math.PI * 2);
+        let x, y, vx, vy, vis;
+        if (isArch) {
+          if (Math.sin(ang) > -0.08) continue;
+          const ar = rr * oMul;
+          x = Math.cos(ang) * ar; y = Math.sin(ang) * ar;
+          vx = -Math.sin(ang); vy = Math.cos(ang);
+          vis = Math.sin(clamp01(-Math.sin(ang)) * Math.PI * 0.5) * 0.72;
+        } else {
+          if (Math.sin(ang) < -0.15) continue;
+          const dr = rr * oMul;
+          x = Math.cos(ang) * dr; y = Math.sin(ang) * dr * 0.23;
+          vx = -Math.sin(ang) * dr; vy = Math.cos(ang) * dr * 0.23;
+          vis = Math.sin(clamp01((Math.sin(ang) + 0.15) / 1.15) * Math.PI);
+        }
+        const doppler = clamp01(0.55 - (x / (rr * 2.4)));
+        const a = (0.28 + 0.68 * doppler) * vis * baseA * (dark ? 1 : 0.6);
+        if (a < 0.02) continue;
+        const img = doppler > 0.52 ? L.streakHot : L.streakRed;
+        if (!img) continue;
+        const w = (10 + 9 * doppler) * s, h = (2.6 + 1.2 * doppler) * s;
+        ctx2d.save();
+        ctx2d.translate(x, y);
+        ctx2d.rotate(Math.atan2(vy, vx));
+        ctx2d.globalAlpha = clamp01(a);
+        ctx2d.drawImage(img, -w * 0.65, -h / 2, w, h);
+        ctx2d.restore();
+      }
+
+      // 8. H5 相对论引力波微涟漪（仅 AI 生成中 + 深色 + quality≥1，alpha ≤ 0.22）
+      if (dark && q >= 1 && !state.reduced && tempo > 0.15) {
+        state.gravPhase = ((state.gravPhase || 0) + dtSec / 2.4) % 1;
+        const gp = state.gravPhase, ge = easeOutCubic(gp);
+        const gr = rr * (1.0 + 1.55 * ge);
+        ctx2d.globalAlpha = clamp01(0.22 * (1 - gp) * (1 - gp) * tempo * baseA);
+        ctx2d.strokeStyle = B.cOut;
+        ctx2d.lineWidth = 1.1;
+        ctx2d.beginPath(); ctx2d.arc(0, 0, gr, 0, Math.PI * 2); ctx2d.stroke();
+      }
+
       ctx2d.restore();
+
+      // 9. 星辰坠落事件视界瞬间的 X 射线微闪（世界坐标，280ms 极速衰减）
+      if (dark && q >= 1 && !state.reduced) {
+        ctx2d.save();
+        ctx2d.globalCompositeOperation = 'lighter';
+        for (let i = 0; i < MAX_INFALL_GLINTS; i++) {
+          const base = i * 3;
+          const t0 = horizonFlashes[base + 2];
+          if (!t0) continue;
+          const u = (now - t0) / 280;
+          if (u >= 1 || u < 0) { horizonFlashes[base + 2] = 0; continue; }
+          const gx = cx + horizonFlashes[base];
+          const gy = cy + horizonFlashes[base + 1];
+          const ga = (1 - u) * (1 - u) * 0.72 * baseA;
+          const gr = 1.8 + 4.5 * u;
+          ctx2d.globalAlpha = clamp01(ga);
+          ctx2d.fillStyle = B.cCore;
+          ctx2d.beginPath(); ctx2d.arc(gx, gy, 1.4 * (1 - u * 0.5), 0, Math.PI * 2); ctx2d.fill();
+          ctx2d.strokeStyle = B.cMid;
+          ctx2d.lineWidth = 0.85;
+          ctx2d.beginPath(); ctx2d.arc(gx, gy, gr, 0, Math.PI * 2); ctx2d.stroke();
+        }
+        ctx2d.restore();
+      }
+
       ctx2d.globalAlpha = 1;
+      ctx2d.globalCompositeOperation = 'source-over';
     }
 
     function drawSignatureCue(P, W, H, now, intensity) {
@@ -1068,24 +1663,29 @@ window.__ModuleLoader__.load({
         ctx2d.strokeStyle = col;
         ctx2d.stroke();
         ctx2d.restore();
+      } else if (anchor === 'sun') {
+        /* 03 太阳轨道：右上角水平变形镜头炫光（预渲染离屏条带，每帧仅 1 次 drawImage） */
+        const fLayer = ensureSunFlareLayer(W);
+        if (fLayer) {
+          const fx = W * 0.86, fy = H * 0.10;
+          const span = W * 0.36;
+          const pulse = 0.84 + 0.16 * Math.sin(now / 2200);
+          ctx2d.globalAlpha = clamp01(pulse * intensity);
+          ctx2d.drawImage(fLayer, fx - span, fy - 2, flareW, 4);
+          ctx2d.globalAlpha = 1;
+        }
       }
-      else if (anchor === 'sun') {
-        /* 03 太阳轨道：右上角电影级水平变形镜头炫光（Anamorphic Flare）——
-           极细 1.5px 水平拉丝，远离中央文字；日冕大范围辉光仍由 CSS --voyage-atm 承担。 */
-        const fx = W * 0.86, fy = H * 0.10;
-        const span = W * 0.36;
-        const pulse = 0.84 + 0.16 * Math.sin(now / 2200);
-        const grd = ctx2d.createLinearGradient(fx - span, fy, fx + span * 0.35, fy);
-        grd.addColorStop(0, 'rgba(251,191,36,0)');
-        grd.addColorStop(0.68, 'rgba(251,191,36,' + ((dark ? 0.42 : 0.28) * pulse * intensity).toFixed(3) + ')');
-        grd.addColorStop(0.78, 'rgba(255,244,214,' + ((dark ? 0.85 : 0.65) * pulse * intensity).toFixed(3) + ')');
-        grd.addColorStop(0.88, 'rgba(251,113,133,' + ((dark ? 0.32 : 0.20) * pulse * intensity).toFixed(3) + ')');
-        grd.addColorStop(1, 'rgba(251,113,133,0)');
-        ctx2d.save();
-        ctx2d.fillStyle = grd;
-        ctx2d.fillRect(fx - span, fy - 1, span * 1.35, 2);
-        ctx2d.restore();
-      }
+    }
+
+    // 模块级复用对象，消除每帧闭包与对象分配
+    const appear = { a: 1, sz: 0 };
+    function calcAppearInto(now, out) {
+      out.sz = featureSize;
+      if (state.reduced || !state.featureAppearT0) { out.a = 1; return out; }
+      const e = easeOutCubic(clamp01((now - state.featureAppearT0) / FEATURE_APPEAR_MS));
+      out.a = e;
+      out.sz = featureSize * (0.93 + 0.07 * e);
+      return out;
     }
 
     function renderFrame(now) {
@@ -1101,24 +1701,21 @@ window.__ModuleLoader__.load({
       const dtSec = state.lastFrame ? Math.min((now - state.lastFrame) / 1000, 0.1) : 0.016;
 
       /* 引擎推进：生成中把巡航节流推到 1.85×（平滑阻尼，收尾自然回落到 1.0）。
-         用户不看状态栏也能从星流速度感到「飞船正在全功率推理」。 */
+         tempo 直接由 thrust 推导，同步驱动脉冲星心跳/光子、黑洞光子环/引力涟漪与吸积流粒。 */
       const targetThrust = state.generating ? 1.85 : 1.0;
       state.thrust = lerp(state.thrust || 1, targetThrust, Math.min(1, dtSec * 2.5));
       const thrust = state.thrust;
-      // 吸积流粒相位累加（而不是拿 now 直接乘），这样推进倍率才真正作用于转速
       state.flowPhase = (state.flowPhase + dtSec * 0.55 * thrust) % (Math.PI * 2000);
 
-      /* 极轻 3D 舷窗视差：鼠标归一化位移 → 指数平滑 → 分三层微偏移
-         （远景星尘 ±1.5px / 黑洞·天体·弧光 ±3.5px / 近景星群 ±7px）。 */
+      /* 极轻 3D 舷窗视差：鼠标归一化位移 → 指数平滑（按 dt 归一化，60fps/30fps 手感一致） */
       let parX = 0, parY = 0;
       if (state.config.parallax && !state.reduced) {
-        state.pmx = lerp(state.pmx, state.mx, 0.08);
-        state.pmy = lerp(state.pmy, state.my, 0.08);
+        const pk = Math.min(1, dtSec * 4.8);
+        state.pmx = lerp(state.pmx, state.mx, pk);
+        state.pmy = lerp(state.pmy, state.my, pk);
         parX = state.pmx; parY = state.pmy;
       }
 
-      /* A1：常规档居中于会话主区（0.56/0.42）；事件视界移到右上舷窗位（0.72/0.26），
-         让吸积盘彻底避开中央标题与输入舱，不再横穿正文。 */
       const isHorizon = !!P.ring;
       const cx = W * (isHorizon ? HOLE_X : 0.56);
       const cy = H * (isHorizon ? HOLE_Y : 0.42);
@@ -1144,21 +1741,26 @@ window.__ModuleLoader__.load({
         else warpAmt = Math.sin(Math.PI * clamp01(wu));
       }
 
-      // 0. 远景星尘（深色为细星尘，浅色为极淡高空微光；deep 档带缓慢景深呼吸）
+      // 0. 远景星尘（预渲染静态离屏层：每帧仅 1 次 drawImage）
       const dustScale = (P.motion === 'stretch' && !state.reduced)
         ? 1 + 0.018 * Math.sin(now / 4000)
         : 1;
-      ctx2d.fillStyle = dark ? '#D6E2F5' : '#FFFFFF';
-      for (let i = 0; i < state.dust.length; i++) {
-        const d = state.dust[i];
-        const dx = cx + (d.x * W - cx) * dustScale + parX * 1.5;
-        const dy = cy + (d.y * H - cy) * dustScale + parY * 1.5;
-        ctx2d.globalAlpha = clamp01(d.a * (dark ? 1 : 0.72) * intensity);
-        ctx2d.fillRect(dx, dy, d.r * 1.4, d.r * 1.4);
+      const dLayer = ensureDustLayer(W, H);
+      if (dLayer) {
+        ctx2d.save();
+        ctx2d.globalAlpha = clamp01(intensity);
+        if (dustScale !== 1) {
+          ctx2d.translate(cx + parX * 1.5, cy + parY * 1.5);
+          ctx2d.scale(dustScale, dustScale);
+          ctx2d.drawImage(dLayer, -cx, -cy, W, H);
+        } else {
+          ctx2d.drawImage(dLayer, parX * 1.5, parY * 1.5, W, H);
+        }
+        ctx2d.restore();
+        ctx2d.globalAlpha = 1;
       }
-      ctx2d.globalAlpha = 1;
 
-      // 1. 档位标志天体特征（月球弧线 / 太阳日冕）
+      // 1. 档位标志天体特征（月球弧线 / 太阳变形镜头光晕）
       drawSignatureCue(P, W, H, now, intensity);
 
       // 2. 地球弧光：离屏条带层 + globalAlpha
@@ -1172,71 +1774,41 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /* 3. 档位标志天体：Medium 日蚀日冕 / High 脉冲星喷流 / Max 黑洞吸积环。
-         三者共用右上舷窗坐标与唯一离屏槽位，永不叠加占用显存。 */
+      /* 3. 档位标志天体：Medium 轻量日全食 / High 量子脉冲星 / Max 卡冈图雅黑洞。
+         全部走双 bundle 缓存（getBundle 刷新 featureSize 与 featureAppearT0），
+         之后调用 calcAppearInto 拿最新包络，粒子与天体同步 0→1 淡入。 */
       const artPX = W * HOLE_X, artPY = H * HOLE_Y;
       const artAnchor = P.anchor || '';
-      /* 浮現包络：0.93 → 1.0 的透明度与缩放，350ms easeOutCubic。
-         切换瞬间不是「啪」地换图，而是从深空里长出来。 */
-      /* 注意顺序：必须在 ensure*Layer() 之后取包络。ensure 内部才调用 allocFeature()，
-         它刷新 featureSize 与 state.featureAppearT0——提前算会拿到「上一档的尺寸 + 已归零的进度」，
-         首帧先按旧尺寸闪一下、再按新尺寸变暗。 */
-      const calcAppear = () => {
-        if (state.reduced) return { a: 1, sz: featureSize };
-        const t0 = state.featureAppearT0;
-        if (!t0) return { a: 1, sz: featureSize };
-        const e = easeOutCubic(clamp01((now - t0) / FEATURE_APPEAR_MS));
-        /* 不透明度真正的「从深空浮现」是 0 → 1；0.93 → 1.0 只有 7%，肉眼等于没淡入。
-           0.93 → 1.0 留给尺寸微缩放。 */
-        return { a: e, sz: featureSize * (0.93 + 0.07 * e) };
-      };
       if (artAnchor === 'sun') {
-        const aR = ringR * 0.9;
-        const eLayer = ensureEclipseLayer(aR);
-        if (eLayer) {
-          const { a, sz } = calcAppear();
-          const pulse = 0.9 + 0.1 * Math.sin(2 * Math.PI * (now / 1000) / 7);
-          ctx2d.save();
-          ctx2d.globalAlpha = clamp01(pulse * intensity * a);
-          ctx2d.translate(artPX + parX * 3.5, artPY + parY * 3.5);
-          ctx2d.drawImage(eLayer, -sz / 2, -sz / 2, sz, sz);
-          ctx2d.restore();
+        const spec = bundleSpecFor('sun');
+        const B = spec && getBundle(spec.key, spec.build);
+        if (B) {
+          calcAppearInto(now, appear);
+          drawEclipse(B, artPX + parX * 3.5, artPY + parY * 3.5, now, intensity, appear.a, appear.sz);
         }
       } else if (artAnchor === 'deep') {
-        const aR = ringR * 0.86;
-        const pLayer = ensurePulsarLayer(aR);
-        if (pLayer) {
-          const { a, sz } = calcAppear();
-          ctx2d.save();
-          ctx2d.globalAlpha = clamp01(intensity * a);
-          ctx2d.translate(artPX + parX * 3.5, artPY + parY * 3.5);
-          ctx2d.rotate(PULSAR_TILT);
-          ctx2d.drawImage(pLayer, -sz / 2, -sz / 2, sz, sz);
-          ctx2d.restore();
-          /* 光子也要跟着淡入，否则天体还没亮起来、粒子先满屏跑 */
-          drawPulsarPhotons(artPX + parX * 3.5, artPY + parY * 3.5, aR, PULSAR_TILT, now, intensity * a);
+        const spec = bundleSpecFor('deep');
+        const B = spec && getBundle(spec.key, spec.build);
+        if (B) {
+          calcAppearInto(now, appear);
+          drawPulsar(B, artPX + parX * 3.5, artPY + parY * 3.5, now, dtSec, intensity, appear.a, appear.sz);
         }
       } else if (P.ring) {
-        const rLayer = ensureRingLayer(ringR);
-        if (rLayer) {
-          const { a, sz } = calcAppear();
-          const op = (0.82 + 0.12 * Math.sin(2 * Math.PI * (now / 1000) / RING_PERIOD_S)) * intensity;
-          const rot = state.reduced ? HOLE_TILT : (HOLE_TILT + Math.sin(now / 9000) * 0.045);
-          ctx2d.save();
-          ctx2d.globalAlpha = clamp01(op * a);
-          ctx2d.translate(cx + parX * 3.5, cy + parY * 3.5);
-          ctx2d.rotate(rot);
-          ctx2d.drawImage(rLayer, -sz / 2, -sz / 2, sz, sz);
-          ctx2d.restore();
-          drawAccretionFlow(cx + parX * 3.5, cy + parY * 3.5, ringR, rot, state.flowPhase, intensity * a);
+        const spec = bundleSpecFor('horizon');
+        const B = spec && getBundle(spec.key, spec.build);
+        if (B) {
+          calcAppearInto(now, appear);
+          drawBlackHole(B, cx + parX * 3.5, cy + parY * 3.5, now, dtSec, intensity, appear.a, appear.sz);
         }
       }
 
-      // 4. 近景星点（sprite 绘制 + 四种运动 + 引力透镜偏折 + 换档跃迁光尾）
+      // 4. 近景星点（sprite 绘制 + 画质阶梯 + 四种运动 + D7 多普勒星轨 + H4 潮汐红移吸入 + 跃迁光尾）
       const sprites = ensureStarSprites();
-      const nShow = sprites ? Math.min(P.stars, STAR_CAP) : 0;
+      const starMul = state.quality >= 2 ? 1 : 0.6;
+      const nShow = sprites ? Math.min(Math.round(P.stars * starMul), STAR_CAP) : 0;
       const dt = state.lastFrame ? Math.min((now - state.lastFrame) / 1000, 0.1) : 0;
       const streakColor = dark ? '#C8D8F5' : '#6A7FA2';
+      const dopplerStreakColor = dark ? '#A5B4FC' : '#6366F1';
 
       for (let i = 0; i < STAR_CAP; i++) {
         const s = state.stars[i];
@@ -1268,7 +1840,6 @@ window.__ModuleLoader__.load({
           const maxR = Math.hypot(W, H) * 0.5;
           const distRatio = clamp01(d / maxR);
           dx /= d; dy /= d;
-          // 越靠近视野边缘，视运动角速度越快（真实透视投影）
           const v = P.speed * thrust * (0.25 + 1.15 * distRatio) * (0.5 + s.depth);
           s.px += dx * v * dt;
           s.py += dy * v * dt;
@@ -1277,14 +1848,15 @@ window.__ModuleLoader__.load({
             s.px = cx + dx * r0; s.py = cy + dy * r0;
           }
           drawX = s.px; drawY = s.py;
-          // 中心阅读区几乎为针尖短点，四周拉出修长星轨（1.6 次方纵深）
           const len = (1.2 + (dark ? 22 : 13) * Math.pow(distRatio, 1.6)) * (0.5 + 0.5 * s.depth);
           const xm = drawX + dx * (len * 0.55), ym = drawY + dy * (len * 0.55);
           const x2 = drawX + dx * len, y2 = drawY + dy * len;
-          ctx2d.strokeStyle = streakColor;
           ctx2d.lineWidth = dark ? 0.95 : 0.75;
+          ctx2d.strokeStyle = streakColor;
           ctx2d.globalAlpha = clamp01(op * 0.28);
           ctx2d.beginPath(); ctx2d.moveTo(drawX, drawY); ctx2d.lineTo(xm, ym); ctx2d.stroke();
+          // D7. 星轨多普勒蓝移：外缘高角速度星轨切冷靛色，不用渐变零开销
+          ctx2d.strokeStyle = distRatio > 0.6 ? dopplerStreakColor : streakColor;
           ctx2d.globalAlpha = clamp01(op * (0.35 + 0.55 * distRatio));
           ctx2d.beginPath(); ctx2d.moveTo(xm, ym); ctx2d.lineTo(x2, y2); ctx2d.stroke();
           ctx2d.globalAlpha = 1;
@@ -1299,17 +1871,31 @@ window.__ModuleLoader__.load({
           s.py += ux * P.speed * thrust * 0.32 * dt;
           d = Math.hypot(cx - s.px, cy - s.py);
           if (d <= ringR * 1.25) {
+            if (dark && state.quality >= 1 && !state.reduced) pushHorizonGlint(s.px - cx, s.py - cy, now);
             const ang = (i * 137.5) * Math.PI / 180;
             const r0 = 0.58 * Math.min(W, H);
             s.px = cx + Math.cos(ang) * r0; s.py = cy + Math.sin(ang) * r0;
             d = r0;
           }
-          // 靠近事件视界时的引力透镜切向偏折
-          const bendZone = ringR * 2.1;
+          // 靠近事件视界时的引力透镜切向偏折 + H4 潮汐红移吸入短尾迹
+          const bendZone = ringR * 2.2;
           if (d < bendZone && d > ringR * 1.05) {
             const bend = Math.min(14, (ringR * 0.14) / Math.max(0.15, (d - ringR) / ringR));
             drawX = s.px + (-uy) * bend;
             drawY = s.py + ux * bend;
+            if (dark && state.quality >= 1 && !state.reduced && d > ringR * 1.25) {
+              const pull = clamp01(1 - (d - ringR * 1.25) / (ringR * 0.95));
+              const tLen = 4 + 6 * pull;
+              const pDistT = 7 * (0.35 + 0.65 * s.depth);
+              const sx = drawX + parX * pDistT, sy = drawY + parY * pDistT;
+              ctx2d.strokeStyle = pull > 0.45 ? '#FF8B3D' : '#FFF4D6';
+              ctx2d.lineWidth = 0.9;
+              ctx2d.globalAlpha = clamp01(op * (0.45 + 0.45 * pull));
+              ctx2d.beginPath();
+              ctx2d.moveTo(sx, sy);
+              ctx2d.lineTo(sx - (ux * 0.72 - uy * 0.68) * tLen, sy - (uy * 0.72 + ux * 0.68) * tLen);
+              ctx2d.stroke();
+            }
           } else {
             drawX = s.px; drawY = s.py;
           }
@@ -1333,7 +1919,6 @@ window.__ModuleLoader__.load({
 
         const sp = sprites.cells[s.tintIdx][s.sizeTier];
         ctx2d.globalAlpha = clamp01(op);
-        // 近景星群视差最强（±7px），越远的星越贴住不动
         const pDist = 7 * (0.35 + 0.65 * s.depth);
         ctx2d.drawImage(
           sprites.c, sp.sx, sp.sy, sp.sdim, sp.sdim,
@@ -1347,40 +1932,66 @@ window.__ModuleLoader__.load({
       return (typeof performance !== 'undefined' && performance && typeof performance.now === 'function')
         ? performance.now() : Date.now();
     }
+
     function effFps() {
-      const base = state.config.fps || 30;
-      const cap = state.fpsCap || 30;
-      return Math.max(1, Math.min(base, cap));
+      if (state.config.fps === 0) return 0;
+      const cap = state.fpsCap || TARGET_FPS;
+      return state.focused ? cap : Math.min(cap, BLUR_FPS);
     }
-    /* 只降不升会让「偶发卡顿」永久留在低档；这里上下都给滞回：
-       连续 60 帧超 12ms 降一档，连续 300 帧低于 5ms 升一档，且升不超过用户设定。 */
-    function trackFrameCost(cost) {
+
+    function resetPerf() {
+      state.costBuf = state.costBuf || new Float32Array(PERF_WINDOW);
+      state.costN = 0;
+      state.costIdx = 0;
+      state.costTick = 0;
+      state.longFrames = 0;
+    }
+
+    /* p90 自适应：先降画质（Q2→Q1→Q0），仍超预算再降帧率（60→30→20，永不低于 20）；
+       轻松时按相反顺序自动回升，避免偶发卡顿锁死低帧。 */
+    function trackFrameCost(cost, rafGap) {
       if (state.reduced || state.config.fps === 0) return;
-      if (cost > PERF_SLOW_MS) { state.slowFrames = (state.slowFrames || 0) + 1; state.fastFrames = 0; }
-      else if (cost < PERF_FAST_MS) { state.fastFrames = (state.fastFrames || 0) + 1; state.slowFrames = 0; }
-      else { state.slowFrames = 0; state.fastFrames = 0; }
-      if (state.slowFrames >= PERF_SLOW_N) {
-        state.slowFrames = 0;
-        const next = FPS_LADDER.filter(f => f < effFps())[0];
-        if (next) { state.fpsCap = next; warnOnce('本机合成偏慢，帧率自动降到 ' + next + 'fps'); }
-      } else if (state.fastFrames >= PERF_FAST_N) {
-        state.fastFrames = 0;
-        const cur = effFps();
-        const up = FPS_LADDER.filter(f => f > cur).pop();
-        if (up && up <= (state.config.fps || 30)) state.fpsCap = up;
+      if (rafGap > 50) state.longFrames = (state.longFrames || 0) + 1;
+      if (!state.costBuf) state.costBuf = new Float32Array(PERF_WINDOW);
+      const buf = state.costBuf;
+      buf[state.costIdx] = cost;
+      state.costIdx = (state.costIdx + 1) % PERF_WINDOW;
+      if (state.costN < PERF_WINDOW) { state.costN++; return; }
+      if (++state.costTick < PERF_EVAL_EVERY) return;
+      state.costTick = 0;
+
+      const sorted = Array.from(buf).sort((a, b) => a - b);
+      state.p50 = sorted[PERF_WINDOW >> 1];
+      state.p90 = sorted[Math.floor(PERF_WINDOW * 0.9)];
+      const curFps = effFps() || TARGET_FPS;
+      const budget = (1000 / curFps) * 0.5; // 60fps → 8.3ms，30fps → 16.7ms
+
+      if (state.p90 > budget) {
+        if (state.quality > 0) {
+          state.quality--;
+        } else {
+          const next = FPS_LADDER.find(f => f < (state.fpsCap || TARGET_FPS));
+          if (next) { state.fpsCap = next; warnOnce('本机合成偏慢，帧率自动降到 ' + next + 'fps'); }
+        }
+        resetPerf();
+      } else if (state.p90 < budget * 0.35) {
+        if ((state.fpsCap || TARGET_FPS) < TARGET_FPS) {
+          state.fpsCap = FPS_LADDER[Math.max(0, FPS_LADDER.indexOf(state.fpsCap) - 1)];
+        } else if (state.quality < 2) {
+          state.quality++;
+        }
+        resetPerf();
       }
     }
 
-    function frameLoop(now) {
-      if (!state.on || state.reduced || state.config.fps === 0) { state.raf = 0; return; }
-      state.raf = requestAnimationFrame(frameLoop);
-      const minMs = state.focused ? Math.round(1000 / effFps()) : IDLE_FPS_MS;
-      if (now - state.lastFrame < minMs) return;
+    const PARAM_KEYS = ['stars', 'bright', 'arc', 'e', 'speed', 'line'];
+    function updateLerpParams(now) {
       if (state.fromParams && state.toParams) {
         const t = clamp01((now - state.paramT0) / PARAM_TRANSITION_MS);
-        const P = {};
-        for (const key of ['stars', 'bright', 'arc', 'e', 'speed', 'line']) {
-          P[key] = lerp(state.fromParams[key], state.toParams[key], t);
+        const P = state.lerpParams || (state.lerpParams = {});
+        for (let i = 0; i < PARAM_KEYS.length; i++) {
+          const k = PARAM_KEYS[i];
+          P[k] = lerp(state.fromParams[k], state.toParams[k], t);
         }
         P.stars = Math.round(P.stars);
         P.motion = state.toParams.motion;
@@ -1391,11 +2002,28 @@ window.__ModuleLoader__.load({
       } else if (!state.params) {
         state.params = steadyParams();
       }
-      /* 自适应降帧：测的是 renderFrame 自己的执行耗时，不是帧间隔
-         （30fps 下帧间隔天然 33ms，用它当预算会永久误判）。 */
+    }
+
+    /* 帧循环：测算屏幕 vsync 间隔后按整数分频渲染，彻底消除 33/50ms 交替抖动 */
+    function frameLoop(now) {
+      if (!state.on || state.reduced || state.config.fps === 0) { state.raf = 0; return; }
+      state.raf = requestAnimationFrame(frameLoop);
+
+      const dv = state.lastRaf ? now - state.lastRaf : 0;
+      state.lastRaf = now;
+      if (dv > 2 && dv < 50) state.vsyncMs = state.vsyncMs ? state.vsyncMs * 0.95 + dv * 0.05 : dv;
+      const vs = state.vsyncMs || 16.67;
+
+      const targetFps = effFps() || TARGET_FPS;
+      const div = Math.max(1, Math.round((1000 / targetFps) / vs));
+      state.frameDiv = div;
+      state.rafTick = ((state.rafTick || 0) + 1) % div;
+      if (state.rafTick !== 0) return;
+
+      updateLerpParams(now);
       if ((window.innerWidth || 0) < 16 || (window.innerHeight || 0) < 16) { state.lastFrame = now; return; }
+
       const t0 = perfNow();
-      /* 熔断：某帧意外异常若在 rAF 里反复抛，会直接刷屏并卡死主线程 */
       try {
         renderFrame(now);
         state.renderErrors = 0;
@@ -1406,7 +2034,7 @@ window.__ModuleLoader__.load({
           warnOnce('渲染连续异常，已自动停帧: ' + ((err && err.message) || err));
         }
       }
-      trackFrameCost(perfNow() - t0);
+      trackFrameCost(perfNow() - t0, dv);
       state.lastFrame = now;
     }
 
@@ -1417,13 +2045,18 @@ window.__ModuleLoader__.load({
       state.rehomeT0 = 0;
       const nShow = Math.min(state.params.stars, STAR_CAP);
       state.starAlpha = state.stars.map((_, i) => (i < nShow ? 1 : 0));
-      renderFrame(performance.now());
+      renderFrame(perfNow());
     }
 
     function startLoop() {
       stopLoop();
       if (!state.on) return;
       if (state.reduced || state.config.fps === 0) { renderStatic(); return; }
+      if (typeof document !== 'undefined' && document.hidden) return;
+      state.lastRaf = 0;
+      state.rafTick = 0;
+      state.lastFrame = 0;
+      resetPerf();
       state.raf = requestAnimationFrame(frameLoop);
     }
     function stopLoop() {
@@ -1582,12 +2215,12 @@ html body[data-voyage-root]:not([data-ds-dark-theme]) #voyage-overlay{
 }
 
 /* ═══ 舷窗玻璃（半透明 + 模糊，让星空透过侧栏与输入舱可见）═══ */
-/* 侧栏：只有最外层画一层通透舰桥玻璃；内层一律透明，避免两层叠加成 92% 死黑 */
+/* 侧栏：只有最外层画一层通透舰桥玻璃；blur 降到 10px 且去掉 saturate，减轻每帧 GPU 合成负担 */
 html body[data-voyage-root][data-voyage-glass] :is([class*="_sidebarCol"],aside){
   position:relative;
   background:var(--voyage-sidebar-glass)!important;
-  backdrop-filter:blur(16px) saturate(1.35);
-  -webkit-backdrop-filter:blur(16px) saturate(1.35);
+  backdrop-filter:blur(10px);
+  -webkit-backdrop-filter:blur(10px);
   border-right:1px solid color-mix(in srgb,var(--voyage-accent) 18%,transparent)!important;
   box-shadow:inset -1px 0 24px -18px var(--voyage-accent);
   transition:border-color ${T},box-shadow ${T},background ${T};
@@ -1632,29 +2265,44 @@ html body[data-voyage-root] [class*="_sidebarCol"] :is(button[class*="_new"],but
 html body[data-voyage-root] [class*="_sidebarCol"] :is([role="treeitem"],[class*="_sessionRow"],[class*="_navItem"]):hover{
   background:color-mix(in srgb,var(--voyage-accent) 9%,transparent)!important;
 }
-html body[data-voyage-root][data-voyage-glass] :is([class*="_card"],[class*="_composerCard"]){
+/* 普通卡片只保留半透明底色与微光边框，不挂 backdrop-filter（避免消息流大量重模糊拖垮合成帧率） */
+html body[data-voyage-root][data-voyage-glass] [class*="_card"]{
   background:var(--voyage-glass-card)!important;
-  backdrop-filter:blur(16px) saturate(1.18);
-  -webkit-backdrop-filter:blur(16px) saturate(1.18);
   border-color:var(--voyage-accent-dim)!important;
   box-shadow:inset 0 0 0 1px var(--voyage-accent-faint),0 10px 30px -14px var(--voyage-accent-dim);
   transition:border-color ${T},box-shadow ${T},background ${T};
 }
-
-/* 输入框聚焦：边框亮起 + 极柔的双色外光，让「准备打字」这件事有明确的呼吸反馈。
-   放在普通卡片规则之后（覆盖顺序直观）；选择器只认输入卡片本身，
-   不再带 [data-voyage-anchor]——那个标记是运行时挂的，万一降级挂到小按钮上，
-   聚焦时会炸出一大圈不该有的卡片投影。 */
-html body[data-voyage-root][data-voyage-glass] :is([class*="_card"],[class*="_composerCard"]):focus-within{
+/* 毛玻璃仅保留给输入舱本身（通过 _composerCard / :has(textarea) / 运行时几何标记 data-voyage-composer 精准命中） */
+html body[data-voyage-root][data-voyage-glass] :is([class*="_composerCard"],[class*="_card"]:has(textarea),[data-voyage-composer]){
+  position:relative;
+  background:var(--voyage-glass-card)!important;
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+  border-color:var(--voyage-accent-dim)!important;
+  box-shadow:inset 0 0 0 1px var(--voyage-accent-faint),0 10px 30px -14px var(--voyage-accent-dim);
+  transition:border-color ${T},box-shadow ${T},background ${T};
+}
+/* 输入框聚焦：边框亮起 + 极柔的双色外光，让「准备打字」这件事有明确的呼吸反馈 */
+html body[data-voyage-root][data-voyage-glass] :is([class*="_composerCard"],[class*="_card"]:has(textarea),[data-voyage-composer]):focus-within{
   border-color:var(--voyage-accent)!important;
   box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--voyage-accent-2) 28%,transparent),
              0 10px 32px -12px var(--voyage-accent-dim);
 }
-/* 弹层 / 菜单 / 对话框不透明兜底（防止 bg-base:transparent 影响对比度） */
+/* 生成中输入舱底边 1px 双色推进器流光（纯 CSS background-position，零 JS 开销） */
+html body[data-voyage-root][data-voyage-generating] :is([class*="_composerCard"],[class*="_card"]:has(textarea),[data-voyage-composer])::after{
+  content:"";position:absolute;left:12px;right:12px;bottom:0;height:1.5px;border-radius:1px;pointer-events:none;
+  background:linear-gradient(90deg,transparent 0%,var(--voyage-accent) 28%,var(--voyage-accent-2) 52%,var(--voyage-accent) 76%,transparent 100%);
+  background-size:200% 100%;
+  animation:voyage-beam 1.8s linear infinite;
+  opacity:0.9;
+}
+@keyframes voyage-beam{
+  0%{background-position:150% 0}
+  100%{background-position:-50% 0}
+}
+/* 弹层 / 菜单 / 对话框高不透明度兜底（无 backdrop-filter，省去大面积弹窗重模糊） */
 html body[data-voyage-root] :is([role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[data-radix-popper-content-wrapper] > *){
   background:var(--voyage-glass-strong)!important;
-  backdrop-filter:blur(20px) saturate(1.12);
-  -webkit-backdrop-filter:blur(20px) saturate(1.12);
   border-color:var(--voyage-accent-faint);
 }
 
@@ -1750,7 +2398,7 @@ html body[data-voyage-root] [data-chat-flow-key] h2{
   padding-left:10px;
   border-left:2.5px solid var(--voyage-accent);
 }
-/* 顶部 1.5px 全宽舰桥氛围光带（贯穿侧栏与主舞台） */
+/* 顶部 1.5px 全宽舰桥氛围光带（贯穿侧栏与主舞台）；Max 事件视界档中央呈现奇点暗核剪影 */
 html body[data-voyage-root]::before{
   content:"";position:fixed;top:0;left:0;right:0;height:1.5px;pointer-events:none;z-index:20;
   background:linear-gradient(90deg,
@@ -1761,6 +2409,20 @@ html body[data-voyage-root]::before{
     transparent 100%);
   opacity:0.75;
   transition:opacity 400ms ease;
+}
+html body[data-voyage-root][data-ds-dark-theme][data-voyage="4"]::before{
+  background:linear-gradient(90deg,
+    transparent 0%,
+    var(--voyage-accent-2) 22%,
+    var(--voyage-accent) 46%,
+    #FFF6DE 48.8%,
+    #010104 49.4%,
+    #010104 50.6%,
+    #FFF6DE 51.2%,
+    var(--voyage-accent) 54%,
+    var(--voyage-accent-2) 78%,
+    transparent 100%);
+  opacity:0.92;
 }
 
 /* ═══ 新消息入场（只对新增节点）═══ */
@@ -1782,14 +2444,13 @@ html body[data-voyage-root] .voyage-enter{animation:voyage-enter ${ENTRY}ms cubi
   letter-spacing:0.10em;color:var(--voyage-accent);opacity:0.92;
   pointer-events:auto;cursor:pointer;height:16px;z-index:2;
 }
-/* 迷你控制台：半透明毛玻璃小浮层，贴在铭牌正上方 */
+/* 迷你控制台：高不透明深空浮层，贴在铭牌正上方 */
 #voyage-panel{
   position:fixed;z-index:500;width:220px;box-sizing:border-box;
   padding:11px 12px 10px;border-radius:12px;
-  background:color-mix(in srgb,var(--voyage-bg) 82%,rgba(8,12,24,0.9));
+  background:var(--voyage-glass-strong);
   border:1px solid var(--voyage-accent-faint);
   box-shadow:0 18px 48px -20px rgba(0,0,0,0.72),inset 0 1px 0 0 color-mix(in srgb,var(--voyage-accent-2) 12%,transparent);
-  backdrop-filter:blur(18px) saturate(1.2);-webkit-backdrop-filter:blur(18px) saturate(1.2);
   font-family:${MONO_FONT};font-size:11px;color:var(--voyage-accent);letter-spacing:0.04em;
 }
 #voyage-panel[hidden]{display:none}
@@ -1837,7 +2498,15 @@ html body[data-voyage-root] .voyage-enter{animation:voyage-enter ${ENTRY}ms cubi
 .voyage-dot{
   width:3.5px;height:3.5px;border-radius:50%;
   background:var(--voyage-accent-dim);opacity:0.45;
-  transition:transform 220ms ease,background-color 220ms ease,opacity 220ms ease,box-shadow 220ms ease;
+  transition:transform 200ms ease,background-color 200ms ease,opacity 200ms ease,box-shadow 200ms ease;
+}
+.voyage-dot:nth-child(1){transition-delay:0ms}
+.voyage-dot:nth-child(2){transition-delay:60ms}
+.voyage-dot:nth-child(3){transition-delay:120ms}
+.voyage-dot:nth-child(4){transition-delay:180ms}
+.voyage-dot:nth-child(5){transition-delay:240ms}
+.voyage-dot-passed{
+  background:color-mix(in srgb,var(--voyage-accent) 68%,transparent);opacity:0.78;
 }
 .voyage-dot-active{
   background:var(--voyage-accent);opacity:1;transform:scale(1.35);
@@ -1880,6 +2549,7 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
   html body[data-voyage-root] [class*="_card"]{transition:none!important}
   html body[data-voyage-root] [data-chat-flow-key]::before{animation:none!important;transition:none!important}
   html body[data-voyage-root][data-voyage-generating] :is(button[type="submit"],[class*="_sendBtn"],[class*="_sendButton"]){animation:none!important}
+  html body[data-voyage-root][data-voyage-generating] :is([class*="_composerCard"],[class*="_card"]:has(textarea),[data-voyage-composer])::after{animation:none!important}
   html body[data-voyage-root] .voyage-enter{animation:voyage-enter-rm ${REDUCED_ENTRY_MS}ms linear}
   @keyframes voyage-enter-rm{from{opacity:0}to{opacity:1}}
   #voyage-readout,#voyage-readout .voyage-readout-layer,.voyage-dot{animation:none!important;transition:none!important}
@@ -1958,14 +2628,14 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
       }
       p.appendChild(toggles);
 
-      // 帧率 + 重置
+      // 帧率（流畅 60 / 静态）+ 重置
       const foot = document.createElement('div');
       foot.className = 'vp-foot';
-      for (const fps of [30, 15, 0]) {
+      for (const fps of [60, 0]) {
         const b = document.createElement('button');
         b.type = 'button';
         b.dataset.fps = String(fps);
-        b.textContent = fps ? fps + 'fps' : '静态';
+        b.textContent = fps ? '流畅 60' : '静态';
         b.addEventListener('click', () => { updateConfig({ fps }); syncPanel(); });
         foot.appendChild(b);
       }
@@ -2011,8 +2681,8 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
       for (let i = 0; i < readoutDots.length; i++) {
         const dot = readoutDots[i];
         if (!dot || !dot.classList) continue;
-        if (i === anchorIdx) dot.classList.add('voyage-dot-active');
-        else dot.classList.remove('voyage-dot-active');
+        dot.classList.toggle('voyage-dot-passed', i < anchorIdx);
+        dot.classList.toggle('voyage-dot-active', i === anchorIdx);
       }
     }
 
@@ -2077,6 +2747,7 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
 
     function applyGearToDom() {
       const anchorKey = state.anchorKeys[state.gearIndex] || ANCHOR_ORDER[state.gearIndex];
+      state.anchorKey = anchorKey;
       document.body.setAttribute('data-voyage', String(ANCHOR_ORDER.indexOf(anchorKey)));
       document.body.style.setProperty('--voyage-line', String(gearLineOpacity()));
       updateReadout();
@@ -2199,6 +2870,9 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
           state.warpT0 = state.paramT0;
           state.warpDir = next > prev ? 1 : -1;
         }
+        prewarmBundle(state.anchorKeys[next]);
+        horizonFlashes.fill(0);
+        resetPerf();
       } else if (!state.reduced) {
         state.fromParams = state.toParams = null;
         state.params = steadyParams();
@@ -2258,10 +2932,27 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
     function syncGenerating() {
       const running = !!document.querySelector('[data-chat-running]');
       if (running !== state.generating) {
+        const wasRunning = state.generating;
         state.generating = running;
         if (running) document.body.setAttribute('data-voyage-generating', '');
         else document.body.removeAttribute('data-voyage-generating');
+        if (wasRunning && !running) resetPerf();
       }
+    }
+
+    function mutationsAddCanvas(muts) {
+      if (!muts) return false;
+      for (let i = 0; i < muts.length; i++) {
+        const added = muts[i].addedNodes;
+        if (!added) continue;
+        for (let j = 0; j < added.length; j++) {
+          const n = added[j];
+          if (!n || n.nodeType !== 1) continue;
+          if (n.tagName === 'CANVAS') return true;
+          if (n.getElementsByTagName && n.getElementsByTagName('canvas').length) return true;
+        }
+      }
+      return false;
     }
 
     function scheduleObserveWork() {
@@ -2271,19 +2962,20 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
         if (!state.on) return;
         try {
           syncFromControl();
-        if (!canvas || !canvas.isConnected || !overlay || !overlay.isConnected) {
-          ensureDom();
-          if (state.reduced || state.config.fps === 0) renderStatic();
-        } else {
-          hideHostBgCanvases();
-        }
-          clearOpaqueStage();
+          if (!canvas || !canvas.isConnected || !overlay || !overlay.isConnected) {
+            ensureDom();
+            if (state.reduced || state.config.fps === 0) renderStatic();
+          } else if (state.canvasDirty) {
+            state.canvasDirty = false;
+            hideHostBgCanvases();
+          }
           syncGenerating();
+          if (!state.generating) clearOpaqueStage();
         } catch (err) {
           state.taskErrors = (state.taskErrors || 0) + 1;
           if (state.taskErrors <= 3) warnOnce('同步任务异常已忽略: ' + ((err && err.message) || err));
         }
-      }, OBSERVE_THROTTLE_MS);
+      }, state.generating ? 250 : OBSERVE_THROTTLE_MS);
     }
 
     function attachFlowObserver() {
@@ -2303,6 +2995,7 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
           attachFlowObserver();
           markEnterNodes(mutations);
         }
+        if (!state.canvasDirty && mutationsAddCanvas(mutations)) state.canvasDirty = true;
         scheduleObserveWork();
       }));
       obs.observe(document.body, {
@@ -2315,8 +3008,10 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
         const dark = document.body.hasAttribute('data-ds-dark-theme');
         if (dark !== state.dark) {
           state.dark = dark;
-          arcKey = '';
-          ringKey = '';
+          disposeCanvas(arcLayer); arcLayer = null; arcKey = '';
+          disposeCanvas(dustLayer); dustLayer = null; dustKey = '';
+          disposeCanvas(flareLayer); flareLayer = null; flareKey = '';
+          disposeAllBundles();
           if (starSprites && starSprites.c) disposeCanvas(starSprites.c);
           starSprites = null;
           starSpritesKey = '';
@@ -2419,8 +3114,13 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
       if (!trigger || !readoutEl) return;
       /* A2：挂到输入卡片「外框」上（舷窗铭牌式，贴在右上沿外侧），
          彻底离开 textarea 打字区，多行输入也不会被压字。 */
-      let card = resolveComposerCard(trigger) || (trigger.closest && trigger.closest('[class*="_card"],[class*="_composerCard"]'))
-        || trigger.parentElement;
+      const resolvedCard = resolveComposerCard(trigger) || (trigger.closest && trigger.closest('[class*="_card"],[class*="_composerCard"]'));
+      if (resolvedCard && resolvedCard !== state.composerEl) {
+        if (state.composerEl && state.composerEl.removeAttribute) state.composerEl.removeAttribute('data-voyage-composer');
+        resolvedCard.setAttribute('data-voyage-composer', '');
+        state.composerEl = resolvedCard;
+      }
+      let card = resolvedCard || trigger.parentElement;
       if (!card) return;
       /* 卡片若自己裁剪溢出（overflow:hidden/clip），贴在它上沿外的铭牌会被切掉 →
          退到不裁剪的父级，保证读数始终可见。 */
@@ -2480,13 +3180,16 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
       if (!state.mqReduced) state.mqReduced = window.matchMedia('(prefers-reduced-motion: reduce)');
       state.reduced = !!state.mqReduced.matches;
       ensureDom();
+      /* 必须先挂 data-voyage-root 再 buildStyles：样式里所有变量都挂在
+         `html body[data-voyage-root]` 下，buildStyles 末尾会立刻用
+         getComputedStyle 校验 --voyage-bg 是否生效，属性晚挂就会误报「样式表未生效」。 */
+      document.body.setAttribute('data-voyage-root', '');
       try { buildStyles(); }
       catch (err) { warnOnce('样式构建失败，已跳过配色：' + ((err && err.message) || err)); }
       buildStars();
       buildDust();
       state.sidebarEl = resolveSidebarEl();
       state.scrollEl = resolveScrollEl();
-      document.body.setAttribute('data-voyage-root', '');
       if (state.config.glass) document.body.setAttribute('data-voyage-glass', '');
       for (const row of document.querySelectorAll('[data-chat-flow-key]')) state.seenRows.add(row);
       syncFromControl();
@@ -2539,6 +3242,10 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
         state.readoutHost.removeAttribute('data-voyage-readout');
         state.readoutHost = null;
       }
+      if (state.composerEl) {
+        state.composerEl.removeAttribute('data-voyage-composer');
+        state.composerEl = null;
+      }
       if (state.appRoot) { state.appRoot.removeAttribute('data-voyage-app'); state.appRoot = null; }
       for (const el of state.clearedStages) {
         if (el && el.removeAttribute) el.removeAttribute('data-voyage-stage-clear');
@@ -2550,17 +3257,25 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
       document.body.removeAttribute('data-voyage');
       document.body.removeAttribute('data-voyage-generating');
       document.body.style.removeProperty('--voyage-line');
-      arcLayer = null; arcKey = ''; arcBandH = 0;
-      disposeCanvas(featureLayer); featureLayer = null; featureKey = ''; featureSize = 0;
-      disposeCanvas(arcLayer); arcLayer = null; arcKey = '';
-      starSprites = null; starSpritesDark = null;
+      disposeAllBundles();
+      disposeCanvas(arcLayer); arcLayer = null; arcKey = ''; arcBandH = 0;
+      disposeCanvas(dustLayer); dustLayer = null; dustKey = '';
+      disposeCanvas(flareLayer); flareLayer = null; flareKey = ''; flareW = 0;
+      if (starSprites && starSprites.c) disposeCanvas(starSprites.c);
+      starSprites = null; starSpritesDark = null; starSpritesKey = '';
       warnedOnce = false;
       state.focused = true;
+      state.fpsCap = TARGET_FPS;
+      state.quality = 2;
       state.readoutPrevGear = -1;
       state.generating = false;
       state.warpT0 = 0; state.warpDir = 0;
       state.rehomeT0 = 0; state.lastMotion = '';
+      state.pulsePhase = 0; state.gravPhase = 0;
+      horizonFlashes.fill(0); horizonFlashIdx = 0;
       state.flowContainer = null;
+      state.checkedCanvases = new WeakSet();
+      state.canvasDirty = true;
       state.seenRows = new WeakSet();
     }
 
@@ -2599,12 +3314,16 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
       warnOnce('画布上下文丢失，已暂停渲染，等待恢复');
     }
     function onContextRestored() {
-      arcKey = '';
-      disposeCanvas(featureLayer); featureLayer = null; featureKey = '';
+      disposeCanvas(arcLayer); arcLayer = null; arcKey = '';
+      disposeCanvas(dustLayer); dustLayer = null; dustKey = '';
+      disposeCanvas(flareLayer); flareLayer = null; flareKey = '';
+      disposeAllBundles();
       if (starSprites && starSprites.c) disposeCanvas(starSprites.c);
       starSprites = null; starSpritesKey = '';
       for (const st of state.stars) st.init = false;
       state.renderErrors = 0;
+      horizonFlashes.fill(0);
+      resetPerf();
       if (state.on && !state.reduced) startLoop();
     }
 
@@ -2619,11 +3338,20 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
     }
 
     if (typeof window !== 'undefined') {
-      // 运行时轻量配置入口：支持调整强度/玻璃/跃迁/读数/帧率并自动持久化
+      // 运行时轻量配置与性能遥测入口：支持调整强度/玻璃/跃迁/读数/帧率并自动持久化
       window.__voyageConfig = {
         get: () => Object.assign({}, state.config),
         set: patch => updateConfig(patch),
         reset: () => updateConfig(DEFAULT_CONFIG),
+        perf: () => ({
+          fps: effFps(),
+          vsyncMs: Number((state.vsyncMs || 16.67).toFixed(2)),
+          divisor: state.frameDiv || 1,
+          quality: state.quality,
+          p50: Number((state.p50 || 0).toFixed(2)),
+          p90: Number((state.p90 || 0).toFixed(2)),
+          longFrames: state.longFrames || 0,
+        }),
       };
       if (window.__VOYAGE_DEBUG__) {
         window.__voyageDebug = {
@@ -2631,6 +3359,7 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
           effortKeyFromCaption, paramsAtGear, formatReadout, setGear, setGearCount, gearLineOpacity,
           hideHostBgCanvases, updateConfig, state, on, safeObserve,
           resolveComposerCard, resolveSidebarEl, resolveScrollEl,
+          getBundle, disposeBundle, prewarmBundle, resetPerf, trackFrameCost, mutationsAddCanvas,
           /* 宿主升级后自查：哪些装饰目标还能靠语义/几何找到，哪些已退化成类名或丢失 */
           report() {
             const tier = (ok, name) => (ok ? name : 'missing');
@@ -2639,13 +3368,17 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
             const scroll = state.scrollEl || resolveScrollEl();
             const trigger = findTrigger();
             return {
-              version: '1.3.4',
+              version: '1.5.0',
               enabled: !!state.on,
               forcedColors: !!(mqForced && mqForced.matches),
               reducedMotion: !!state.reduced,
               dark: !!state.dark,
               fps: effFps(),
               fpsCap: state.fpsCap,
+              quality: state.quality,
+              p50: Number((state.p50 || 0).toFixed(2)),
+              p90: Number((state.p90 || 0).toFixed(2)),
+              longFrames: state.longFrames || 0,
               gear: state.gearIndex,
               anchor: state.anchorKey,
               targets: {

@@ -177,14 +177,24 @@ win.__ModuleLoader__ = { load({ factory }) { mod = factory(() => ({})); } };
 
 const consoleStub = { warn: (...a) => console.log('    [plugin warn]', ...a), log: () => {}, error: console.error };
 
+const idleQueue = [];
+let idleId = 1;
+let idleCanceled = 0;
+const reqIdle = cb => { const id = idleId++; idleQueue.push({ id, cb }); return id; };
+const cancelIdleStub = id => {
+  const i = idleQueue.findIndex(e => e.id === id);
+  if (i >= 0) { idleQueue.splice(i, 1); idleCanceled++; }
+};
+
 const run = new Function(
   'window', 'document', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame',
+  'requestIdleCallback', 'cancelIdleCallback',
   'MutationObserver', 'navigator', 'console', 'setTimeout', 'clearTimeout', 'getComputedStyle',
   src,
 );
 const req = cb => { const id = rafId++; rafQueue.push({ id, cb }); return id; };
 const cancel = id => { const i = rafQueue.findIndex(e => e.id === id); if (i >= 0) rafQueue.splice(i, 1); };
-run(win, doc, { now: () => nowMs }, req, cancel,
+run(win, doc, { now: () => nowMs }, req, cancel, reqIdle, cancelIdleStub,
   MO, { language: 'zh-CN' }, consoleStub, () => 0, () => {}, getComputedStyleStub);
 
 /* ───────────────── 1. 纯函数：档位→锚点 ───────────────── */
@@ -318,9 +328,9 @@ const readoutCss = (css.match(/#voyage-readout\{[^}]*\}/) || [''])[0];
 ok(!/(^|[;{\s])backdrop-filter\s*:/.test(readoutCss), '铭牌不再挂 backdrop-filter（省一个常驻合成层）');
 ok(/\bright:\s*54px/.test(readoutCss), '铭牌右移 54px');
 ok(/const DPR_MAX = 1\.5/.test(src) && /const CANVAS_DPR_MAX = 1\.25/.test(src), '主画布 DPR 封顶 1.25、离屏 1.5');
-ok(/function allocFeature\(/.test(src) && !/let ringLayer/.test(src), '天体离屏收口到唯一槽位 allocFeature');
-ok(/disposeCanvas\(featureLayer\)/.test(src), '切档时主动归零旧天体画布');
-ok(/function ensureEclipseLayer/.test(src) && /function ensurePulsarLayer/.test(src), 'Medium 日蚀 / High 脉冲星渲染器已接入');
+ok(/function getBundle\(/.test(src) && /function disposeBundle\(/.test(src) && /pendingBundle/.test(src), '天体离屏升级为双 bundle 缓存 + 空闲预热槽');
+ok(/disposeAllBundles\(\)/.test(src), '切主题/缩放/恢复/禁用时统一释放所有 bundle 与 idle 回调');
+ok(/function buildSunBundle/.test(src) && /function buildPulsarBundle/.test(src) && /function buildRingBundle/.test(src), 'Medium 轻量日食 / High 脉冲星 / Max 卡冈图雅黑洞渲染器已接入');
 ok(/PULSAR_TILT = -32 \* Math\.PI \/ 180/.test(src), '脉冲星喷流倾角 -32°');
 ok(/function pruneDetached\(/.test(src), '游离 DOM 定期回收已接入');
 ok(/contextlost/.test(src) && /contextrestored/.test(src), '画布 context 丢失/恢复已处理');
@@ -328,29 +338,38 @@ ok(/state\.renderErrors >= 5/.test(src), '渲染连续 5 次异常自动停帧')
 ok(/W < 16 \|\| H < 16/.test(src), '0×0 最小化窗口守卫');
 ok(/readoutTimer = setTimeout/.test(src), '铭牌快速连切有清场兜底');
 ok(/sx: Math\.round\(ox \* dpr\)/.test(src), '星点 sprite 合并为单张图集（按设备像素存源矩形）');
-// v1.4.1 收尾三细节
+// v1.5.0 流畅度与特效结构校验
 ok(/const FEATURE_APPEAR_MS = 350/.test(src) && /state\.featureAppearT0 = perfNow\(\)/.test(src), '切档天体 350ms 跃迁浮现已记时');
-ok(/drawCone\(1, 7, 7, 0\.55\)/.test(src), '喷流外层改为核心 2px → 端点 14px 的狭长锥');
+ok(/const FPS_LADDER = \[60, 30, 20\]/.test(src), '自适应帧率阶梯锁定 [60, 30, 20]（最低不低于 20fps）');
+ok(/state\.vsyncMs/.test(src) && /state\.frameDiv = div/.test(src), '帧循环采用 vsync 整数分频（消除 33/50ms 抖动）');
+ok(/function ensureDustLayer\(/.test(src) && /function ensureSunFlareLayer\(/.test(src), '远景星尘与太阳镜头拉丝已离屏预渲染');
+ok(/checkedCanvases/.test(src) && /mutationsAddCanvas/.test(src), 'canvas 仅检查一次（WeakSet）且仅在新增 canvas 时扫描');
+ok(/if \(!state\.generating\) clearOpaqueStage\(\)/.test(src), 'AI 生成中跳过 clearOpaqueStage 避免强制重排');
 ok(/g\.filter = 'blur\(3px\)';/.test(src), '磁层内环加 blur(3px) 等离子柔光');
 ok(/globalAlpha = 0\.35;/.test(src), '磁层外环透明度降到 0.35，不再像铁丝环');
-ok(/focus-within/.test(css), '输入框聚焦呼吸边框已加');
+ok(/const sweep =/.test(src) && /state\.pulsePhase/.test(src) && /ctx2d\.ellipse\(0, 0, rr, rr \* 0\.30/.test(src), 'High 脉冲星具备灯塔扫束、心跳脉冲与激波环');
+ok(/L\.wind/.test(src) && /g\.bezierCurveTo\(/.test(src), 'High 脉冲星具备偶极磁力线与脉冲星风云');
+ok(/L\.photon/.test(src) && /L\.streakHot/.test(src) && /isArch/.test(src) && /state\.gravPhase/.test(src), 'Max 黑洞具备光子环闪烁、拖尾 sprite、上光拱微粒与生成中引力波涟漪');
+ok(/L\.swirl/.test(src) && /L\.knot/.test(src) && /cIsco/.test(src) && /pushHorizonGlint/.test(src), 'Max 黑洞具备 3D 旋转螺旋涡盘、聚束耀斑热斑、蓝白 ISCO 临界环与星辰坠落微闪');
+ok(/frontH = Math\.max\(24/.test(src) && /photonSize = Math\.ceil\(r \* 3\.2\)/.test(src), 'Max 黑洞采用窄条带前景盘与紧凑光子环方框显著压降显存');
+ok(/\[data-voyage="4"\]::before/.test(css), 'Max 事件视界顶部舰桥光带具备奇点暗核剪影');
+ok(/function buildSunBundle/.test(src) && /L\.star/.test(src) && !/coronaA/.test(src), 'Medium 日食精简为轻量 2 层（静态日冕蚀盘 + 6 芒星芒呼吸）');
+ok(/focus-within/.test(css) && /voyage-beam/.test(css), '输入舱聚焦呼吸与生成中底部双色流光已加');
 
-// ── v1.4.3：浮现包络必须取在 ensure*Layer 之后 + 粒子同步淡入 ──
+// ── v1.5.0：毛玻璃精准收窄（普通 _card 与弹层不挂 backdrop-filter）──
 {
-  const iEnsure = src.indexOf('const eLayer = ensureEclipseLayer(aR);');
-  const iCalc = src.indexOf('const { a, sz } = calcAppear();');
-  ok(iEnsure > 0 && iCalc > iEnsure, '包络在 ensure*Layer 之后计算（拿得到最新 featureSize）', { iEnsure, iCalc });
-  ok(/const calcAppear = \(\) =>/.test(src), 'calcAppear 辅助函数存在');
-  ok(/return \{ a: e, sz: featureSize \* \(0\.93 \+ 0\.07 \* e\) \}/.test(src), '不透明度 0→1、缩放 0.93→1.0（两者不再混用同一区间）');
-  ok(/drawPulsarPhotons\([^)]*intensity \* a\)/.test(src), '脉冲星光子跟随包络淡入');
-  ok(/drawAccretionFlow\([^)]*intensity \* a\)/.test(src), '吸积流粒跟随包络淡入');
+  const plainCardCss = (css.match(/html body\[data-voyage-root\]\[data-voyage-glass\] \[class\*="_card"\]\{[^}]*\}/) || [''])[0];
+  ok(!!plainCardCss && !/backdrop-filter\s*:/.test(plainCardCss), '普通 _card 规则不含 backdrop-filter（消除消息流重模糊）', plainCardCss);
+  const composerCss = (css.match(/html body\[data-voyage-root\]\[data-voyage-glass\] :is\(\[class\*="_composerCard"\],\[class\*="_card"\]:has\(textarea\),\[data-voyage-composer\]\)\{[^}]*\}/) || [''])[0];
+  ok(!!composerCss && /backdrop-filter:blur\(12px\)/.test(composerCss), '输入舱专属规则保留 blur(12px) 毛玻璃');
+  const dialogCss = (css.match(/html body\[data-voyage-root\] :is\(\[role="dialog"[^\n]*\)\{[^}]*\}/) || [''])[0];
+  ok(!!dialogCss && !/backdrop-filter\s*:/.test(dialogCss), '弹层/菜单不再挂 backdrop-filter');
   const fw = (css.match(/[^\n]*focus-within[^\n]*/) || [''])[0];
   ok(fw && !/data-voyage-anchor/.test(fw), '聚焦选择器不再含 [data-voyage-anchor]', fw);
-  const plain = css.indexOf('html body[data-voyage-root][data-voyage-glass] :is([class*="_card"],[class*="_composerCard"]){');
-  const focus = css.indexOf(':focus-within{');
-  ok(plain > 0 && focus > plain, '聚焦规则排在普通卡片规则之后', { plain, focus });
+  ok(/function calcAppearInto\(/.test(src) && /out\.a = e;/.test(src), '复用对象 calcAppearInto 消除每帧闭包分配，不透明度 0→1');
+  ok(/updateLerpParams\(now\)/.test(src) && /state\.lerpParams/.test(src), '参数过渡复用 state.lerpParams 消除每帧对象分配');
 }
-// ── v1.4.2 稳定性 / 安全性加固 ──
+// ── v1.5.0 配置迁移、p90 自适应与稳定性校验 ──
 {
   const D2 = win.__voyageDebug;
   const before = D2.state.config.intensity;
@@ -359,10 +378,38 @@ ok(/focus-within/.test(css), '输入框聚焦呼吸边框已加');
   D2.updateConfig({ intensity: 99 });
   ok(D2.state.config.intensity === 1.5, '超界强度被夹到 1.5', D2.state.config.intensity);
   D2.updateConfig({ fps: 999 });
-  ok(D2.state.config.fps === 30, '非法帧率回落到 30', D2.state.config.fps);
+  ok(D2.state.config.fps === 60, '非法帧率回落到 60', D2.state.config.fps);
+  D2.updateConfig({ fps: 30 });
+  ok(D2.state.config.fps === 60, '旧版 fps:30 自动迁移为 60', D2.state.config.fps);
+  D2.updateConfig({ fps: 15 });
+  ok(D2.state.config.fps === 60, '旧版 fps:15 自动迁移为 60', D2.state.config.fps);
   D2.updateConfig({ __proto__: { pollutedFlag: 1 } });
   ok(({}).pollutedFlag === undefined, '配置中的 __proto__ 不会污染 Object.prototype');
   D2.updateConfig({ intensity: before });
+
+  // p90 自适应：先降画质 2→1→0，再降帧率 60→30→20，且永不低于 20
+  D2.state.quality = 2; D2.state.fpsCap = 60; D2.resetPerf();
+  for (let i = 0; i < 135; i++) D2.trackFrameCost(25, 16.67);
+  ok(D2.state.quality === 1 && D2.state.fpsCap === 60, '首次超预算先降画质 Q2→Q1，帧率保持 60', { q: D2.state.quality, cap: D2.state.fpsCap });
+  for (let i = 0; i < 135; i++) D2.trackFrameCost(25, 16.67);
+  ok(D2.state.quality === 0 && D2.state.fpsCap === 60, '再次超预算降画质 Q1→Q0', { q: D2.state.quality, cap: D2.state.fpsCap });
+  for (let i = 0; i < 135; i++) D2.trackFrameCost(25, 16.67);
+  ok(D2.state.fpsCap === 30, '画质到底后再降帧率 60→30', D2.state.fpsCap);
+  for (let i = 0; i < 135; i++) D2.trackFrameCost(25, 33.33);
+  ok(D2.state.fpsCap === 20, '继续超预算降至最低 20fps', D2.state.fpsCap);
+  for (let i = 0; i < 135; i++) D2.trackFrameCost(25, 50);
+  ok(D2.state.fpsCap === 20, '帧率锁死下限 20fps 不再下探', D2.state.fpsCap);
+  // 恢复原状
+  D2.state.quality = 2; D2.state.fpsCap = 60; D2.resetPerf();
+
+  // WeakSet 去重：重复调用 hideHostBgCanvases 不再重复测量 chartCanvas 布局
+  let rectReads = 0;
+  const origRect = chartCanvas.getBoundingClientRect;
+  chartCanvas.getBoundingClientRect = () => { rectReads++; return origRect.call(chartCanvas); };
+  D2.hideHostBgCanvases();
+  D2.hideHostBgCanvases();
+  chartCanvas.getBoundingClientRect = origRect;
+  ok(rectReads === 0, '已检业务 canvas 记入 WeakSet，重复调用不再触发 getBoundingClientRect', rectReads);
 
   // 监听器兜底：宿主事件流不能被皮肤的异常打断
   const fakeEl = { _l: [], addEventListener(type, fn) { this._l.push(fn); }, removeEventListener() {} };
@@ -396,13 +443,13 @@ ok(!!scale && scale.children[3].classList.contains('voyage-dot-active'), 'deep �
 const readoutText = readout ? readout.children.map(c => c.textContent).filter(Boolean).join(' | ') : '(未挂载)';
 ok(/DEEP SPACE/.test(readoutText), '读数行 = ' + readoutText);
 
-console.log('  · 驱动 6 帧 rAF（验 sprite + 条带弧光缓存 + 无主画布 filter 污染）');
+console.log('  · 驱动 6 帧 rAF（验 sprite + 条带弧光 + 静态星尘层 + 脉冲星/黑洞/日食实机绘制）');
 let frames = 0;
 try {
-  while (rafQueue.length && frames < 6) { const { cb } = rafQueue.shift(); nowMs += 40; cb(nowMs); frames++; }
+  while (rafQueue.length && frames < 6) { const { cb } = rafQueue.shift(); nowMs += 16.67; cb(nowMs); frames++; }
 } catch (e) { threw = e; }
 ok(!threw, `${frames} 帧渲染无异常`, threw && String(threw.stack || threw));
-ok(!!cv && cv._ctx._calls.drawImage >= 1, '星点 sprite 与弧光走离屏预渲染层（drawImage 被调用）', cv && cv._ctx._calls.drawImage);
+ok(!!cv && cv._ctx._calls.drawImage >= 1, '星点 sprite、静态星尘层与天体走离屏预渲染层（drawImage 被调用）', cv && cv._ctx._calls.drawImage);
 // v1.2 三阶瑞利散射：离屏层依次用 blur(16px) / blur(4px) 再画 1x 晨线，故按前缀判定
 const arcLayer = created.find(n => n !== cv && n._ctx && typeof n._ctx.filter === 'string' && n._ctx.filter.indexOf('blur(') === 0);
 ok(!!arcLayer, '弧光在离屏层上做 blur（主画布不再设 filter）', arcLayer && arcLayer._ctx.filter);
@@ -410,17 +457,28 @@ ok(!!arcLayer && arcLayer.height < win.innerHeight * win.devicePixelRatio * 0.5,
   '弧光离屏层采用底部条带高度（显著节省显存）', arcLayer && { w: arcLayer.width, h: arcLayer.height });
 ok(!!cv && !(typeof cv._ctx.filter === 'string' && cv._ctx.filter.indexOf('blur(') === 0), '主画布 ctx.filter 未被污染', cv && cv._ctx.filter);
 
-console.log('  · 换档跃迁与运动模式切换复位（horizon → leo）');
+console.log('  · 换档跃迁、空闲预热与三档天体渲染（sun / horizon / leo）');
+D.setGear(2, true); // Medium (sun, parallax)
+if (rafQueue.length) { const { cb } = rafQueue.shift(); nowMs += 16.67; cb(nowMs); }
 D.setGear(5, true); // 升到 Max (horizon, converge)
 ok(D.state.warpT0 > 0 && D.state.warpDir === 1, '升档触发正向跃迁（warpDir=1）');
-if (rafQueue.length) { const { cb } = rafQueue.shift(); nowMs += 40; cb(nowMs); }
+ok(idleQueue.length > 0, '切档自动排队 requestIdleCallback 预构建目标天体 bundle');
+// 执行一次 idle 回调预热 horizon，并在生成中驱动黑洞渲染（含引力波涟漪）
+D.state.generating = true;
+if (idleQueue.length) idleQueue.shift().cb();
+if (rafQueue.length) { const { cb } = rafQueue.shift(); nowMs += 16.67; cb(nowMs); }
+if (rafQueue.length) { const { cb } = rafQueue.shift(); nowMs += 16.67; cb(nowMs); }
+D.state.generating = false;
 D.setGear(0, true); // 降回 Default (leo, twinkle)
 ok(D.state.warpT0 > 0 && D.state.warpDir === -1, '降档触发反向跃迁（warpDir=-1）');
-if (rafQueue.length) { const { cb } = rafQueue.shift(); nowMs += 40; cb(nowMs); }
+if (rafQueue.length) { const { cb } = rafQueue.shift(); nowMs += 16.67; cb(nowMs); }
 ok(D.state.rehomeT0 > 0, '从 converge 切回 twinkle 自动触发星星位置平滑复位（rehomeT0）');
 
-console.log('  · 运行时配置入口（window.__voyageConfig）');
-ok(!!win.__voyageConfig, 'window.__voyageConfig 可用');
+console.log('  · 运行时配置与性能遥测入口（window.__voyageConfig）');
+ok(!!win.__voyageConfig && typeof win.__voyageConfig.perf === 'function', 'window.__voyageConfig 及 perf() 可用');
+const perfSnap = win.__voyageConfig.perf();
+ok(['fps', 'vsyncMs', 'divisor', 'quality', 'p50', 'p90', 'longFrames'].every(k => k in perfSnap),
+  'perf() 返回完整性能遥测字段', perfSnap);
 win.__voyageConfig.set({ glass: false, readout: false });
 ok(!doc.body.hasAttribute('data-voyage-glass'), '关闭 glass 后移除 data-voyage-glass');
 ok(readout.style.display === 'none', '关闭 readout 后隐藏读数行');
@@ -442,9 +500,11 @@ ok(!cfgThrew && D.state.config.warp === false, '关掉换档跃迁后 config.war
 try { (warpBtn._listeners.click || []).forEach(fn => fn({})); } catch (e) { cfgThrew = e; }
 ok(D.state.config.warp === true, '再点一次恢复 config.warp === true');
 const fpsBtns = panel ? panel.children.flatMap(c => (c.children || [])).filter(c => c.dataset && c.dataset.fps) : [];
-ok(fpsBtns.length === 3, '帧率三档按钮齐全', fpsBtns.length);
+ok(fpsBtns.length === 2, '帧率按钮精简为 2 档（流畅 60 / 静态）', fpsBtns.length);
 if (fpsBtns[1]) try { (fpsBtns[1]._listeners.click || []).forEach(fn => fn({})); } catch (e) { cfgThrew = e; }
-ok(D.state.config.fps === 15, '切到 15fps 生效', D.state.config.fps);
+ok(D.state.config.fps === 0, '切到静态（0fps）生效', D.state.config.fps);
+if (fpsBtns[0]) try { (fpsBtns[0]._listeners.click || []).forEach(fn => fn({})); } catch (e) { cfgThrew = e; }
+ok(D.state.config.fps === 60, '切回流畅 60 生效', D.state.config.fps);
 try { (readout._listeners.click || []).slice().forEach(fn => fn({ target: readout, stopPropagation() {} })); } catch (e) { threw = e; }
 ok(!!panel && panel.hasAttribute('hidden'), '再点铭牌收起控制台');
 win.__voyageConfig.reset();
@@ -453,14 +513,17 @@ console.log('  · 运行中切换 prefers-reduced-motion');
 try { mq.fire(true); } catch (e) { threw = e; }
 ok(!threw, 'reduced-motion 打开不抛异常', threw && String(threw.stack || threw));
 const beforeFrames = frames;
-try { for (let i = 0; i < 3 && rafQueue.length; i++) { const { cb } = rafQueue.shift(); nowMs += 40; cb(nowMs); frames++; } } catch (e) { threw = e; }
+try { for (let i = 0; i < 3 && rafQueue.length; i++) { const { cb } = rafQueue.shift(); nowMs += 16.67; cb(nowMs); frames++; } } catch (e) { threw = e; }
 ok(!threw && frames === beforeFrames, 'reduced 后 rAF 循环停止（不再排队帧）', { beforeFrames, frames });
 try { mq.fire(false); } catch (e) { threw = e; }
 ok(!threw && rafQueue.length > 0, '关闭 reduced 后循环被重新拉起');
 
 console.log('  · disable 彻底还原');
+D.prewarmBundle('deep'); // 故意留一个未触发的 idle 回调验证 disable 会清理
+const idleBeforeDisable = idleQueue.length;
 try { cleanup(); } catch (e) { threw = e; }
 ok(!threw, 'disable() 不抛异常', threw && String(threw.stack || threw));
+ok(idleBeforeDisable > 0 && idleQueue.length === 0 && idleCanceled > 0, 'disable() 后空闲预构建回调已取消', { idleBeforeDisable, left: idleQueue.length, idleCanceled });
 ok(!doc.body.children.includes(panel), 'disable() 后控制台浮层已从 body 摘除');
 ok(rafQueue.length === 0, 'disable() 后没有残留的 rAF 排队', rafQueue.length);
 ok(!doc.body.hasAttribute('data-voyage-root'), 'data-voyage-root 已移除');
