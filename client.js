@@ -1,4 +1,4 @@
-// @local/voyage-theme — 「远航 Voyage」space theme for the DSH web client.
+// dsh-voyage-theme — 「远航 Voyage」space theme for the DSH web client.
 // Architecture:
 //   1. CONFIG & LOCALE  — 5 orbital anchors, gear maps, runtime config
 //   2. STATE            — lifecycle, motion transition, warp & rehome state
@@ -10,7 +10,7 @@
 //   6. LIFECYCLE        — scoped observers, host canvas guard, full teardown on disable
 
 window.__ModuleLoader__.load({
-  id: '@local/voyage-theme',
+  id: 'dsh-voyage-theme',
   factory(require) {
     'use strict';
 
@@ -2081,8 +2081,8 @@ window.__ModuleLoader__.load({
       if (styleEl) styleEl.remove();
       styleEl = document.createElement('style');
       styleEl.id = 'voyage-styles';
-      styleEl.dataset.plugin = '@local/voyage-theme';
-      styleEl.dataset.pluginCss = '@local/voyage-theme/styles';
+      styleEl.dataset.plugin = 'dsh-voyage-theme';
+      styleEl.dataset.pluginCss = 'dsh-voyage-theme/styles';
       const T = `${state.reduced ? REDUCED_COLOR_MS : 400}ms ease-out`;
       const BG_MS = state.reduced ? REDUCED_COLOR_MS : 600;
       const ENTRY = state.reduced ? REDUCED_ENTRY_MS : ENTRY_MS;
@@ -3368,7 +3368,7 @@ html body[data-voyage-root] :is(button[type="submit"],[class*="_sendBtn"],[class
             const scroll = state.scrollEl || resolveScrollEl();
             const trigger = findTrigger();
             return {
-              version: '1.5.0',
+              version: '1.5.1',
               enabled: !!state.on,
               forcedColors: !!(mqForced && mqForced.matches),
               reducedMotion: !!state.reduced,

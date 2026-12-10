@@ -356,6 +356,17 @@ ok(/\[data-voyage="4"\]::before/.test(css), 'Max 事件视界顶部舰桥光带�
 ok(/function buildSunBundle/.test(src) && /L\.star/.test(src) && !/coronaA/.test(src), 'Medium 日食精简为轻量 2 层（静态日冕蚀盘 + 6 芒星芒呼吸）');
 ok(/focus-within/.test(css) && /voyage-beam/.test(css), '输入舱聚焦呼吸与生成中底部双色流光已加');
 
+// ── 包名三处一致性强校验（防止 package.json / cordis.patch.yml / client.js 错位导致安装后不加载）──
+{
+  const pkgJson = JSON.parse(readFileSync(resolve(here, '..', 'package.json'), 'utf8'));
+  const patchYml = readFileSync(resolve(here, '..', 'cordis.patch.yml'), 'utf8');
+  const patchName = (patchYml.match(/name:\s*['"]?([^\s'"]+)['"]?/) || [])[1];
+  const clientId = (src.match(/__ModuleLoader__\.load\(\{\s*id:\s*['"]([^'"]+)['"]/) || [])[1];
+  ok(!!pkgJson.name && patchName === pkgJson.name && clientId === pkgJson.name,
+    'package.json / cordis.patch.yml / client.js 三处包名完全一致',
+    { pkg: pkgJson.name, patch: patchName, client: clientId });
+}
+
 // ── v1.5.0：毛玻璃精准收窄（普通 _card 与弹层不挂 backdrop-filter）──
 {
   const plainCardCss = (css.match(/html body\[data-voyage-root\]\[data-voyage-glass\] \[class\*="_card"\]\{[^}]*\}/) || [''])[0];
