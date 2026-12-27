@@ -1,7 +1,7 @@
 {
   "zh": {
-    "title": "远航",
-    "description": "太空远航主题：随推理强度离地越远，画面越深邃、越静谧。",
+    "title": "远航 Voyage",
+    "description": "太空驾驶舱主题：推理强度即离地距离，含视网膜混合黑洞、穹顶舷窗与 WebGL 虫洞跃迁、极简暗色磨砂控制台、按模型记档与草稿防丢。",
     "toggle": "启用远航主题",
     "anchors": {
       "leo": "近地轨道",
@@ -13,7 +13,7 @@
   },
   "en": {
     "title": "Voyage",
-    "description": "Space voyage theme: the higher the reasoning effort, the deeper and quieter the view.",
+    "description": "Space cockpit theme: reasoning effort as orbital altitude, featuring a Retina hybrid Event Horizon, Cupola visor & WebGL wormhole warp, frosted dark-glass console, effort memory, and draft auto-save.",
     "toggle": "Enable Voyage theme",
     "anchors": {
       "leo": "LOW EARTH ORBIT",
